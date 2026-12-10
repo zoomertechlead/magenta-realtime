@@ -96,7 +96,8 @@ def main():
   p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
   p.add_argument('--bundles', default='f16,q8')
   args = p.parse_args()
-  _, td = golden._read_bundle(_TD / 'depthformer_long')  # pylint: disable=protected-access
+  # pylint: disable-next=protected-access
+  _, td = golden._read_bundle(_TD / 'depthformer_long')
   conds, forced = td['cond'], td['forced']
   ref, ref_t = td['logits'], td['temporal_out']
   results = {}
