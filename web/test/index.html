@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- Copyright 2026 Google LLC. Licensed under the Apache License, Version 2.0. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>mrt-web tests</title>
+  <style>
+    body { font: 13px/1.4 ui-monospace, monospace; margin: 1em; }
+    .pass { color: #176b2c; } .fail { color: #b00020; } .skip { color: #777; }
+    pre { margin: 0.2em 0 0.6em 2em; white-space: pre-wrap; color: #333; }
+    .log { color: #555; }
+  </style>
+</head>
+<body>
+  <h3>mrt-web WebGPU tests</h3>
+  <p>Query parameters: <code>?grep=matvec&amp;grep=/regex/&amp;slow=1&amp;probes=1</code></p>
+  <div id="status">loading...</div>
+  <div id="results"></div>
+  <script type="module" src="/dist/test/tests.js"></script>
+</body>
+</html>

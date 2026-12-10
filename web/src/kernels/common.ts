@@ -155,7 +155,29 @@ export function dummyBuffer(gpu: Gpu): GPUBuffer {
   return b;
 }
 
-/** A dummy *view* (f32[1]) for optional tensor arguments. */
+const rwDummies = new WeakMap<GPUDevice, GPUBuffer[]>();
+
+/**
+ * A scratch read_write binding for an absent optional *output*. Distinct from
+ * `dummyBuffer` (a buffer may not be bound both read-only and read_write in
+ * one dispatch); use a different `slot` for each absent output of a kernel.
+ */
+export function dummyRwTensor(gpu: Gpu, slot = 0): Tensor {
+  let arr = rwDummies.get(gpu.device);
+  if (!arr) rwDummies.set(gpu.device, (arr = []));
+  while (arr.length <= slot) {
+    arr.push(
+      gpu.device.createBuffer({
+        label: `dummy_rw${arr.length}`,
+        size: 256,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      }),
+    );
+  }
+  return {buffer: arr[slot], byteOffset: 0, shape: [1], dtype: 'f32', label: `dummy_rw${slot}`};
+}
+
+/** A dummy read-only *view* (f32[1]) for absent optional inputs. */
 export function dummyTensor(gpu: Gpu): Tensor {
   return {buffer: dummyBuffer(gpu), byteOffset: 0, shape: [1], dtype: 'f32', label: 'dummy'};
 }

@@ -13,6 +13,7 @@
     "noUnusedParameters": false,
     "exactOptionalPropertyTypes": false,
     "isolatedModules": true,
+    "resolveJsonModule": true,
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
     "noEmit": true

@@ -20,7 +20,7 @@
  *   y[b, n] = act( sum_k W(n, k) * x[b, k] + bias[n] )   (+ y[b, n] if accumulate)
  *
  * Two weight layouts:
- *  - 'oi' : W stored [N][K] (row n = output n). PREFERRED. A workgroup of 256
+ *  - 'oi' : W stored [N][K] (row n = output n). Expected best on GPUs. A workgroup of 256
  *    threads computes 256/TPR output rows; the TPR threads of a row read
  *    consecutive vec4s of that row (coalesced, each weight read exactly once),
  *    and reduce through workgroup memory. For [4096 x 1024] this is 512
@@ -29,8 +29,11 @@
  *  - 'io' : W stored [K][N] (JAX `Dense` kernel / einsum 'd,dnh' layout, as
  *    exported). A workgroup covers 64 outputs (16 x vec4 columns) with the K
  *    reduction split over 16 thread rows. Works without a transpose at load
- *    time but has 4-16x fewer workgroups; transpose at load (bundle loader
- *    `transpose` option) for production.
+ *    time but has 4-16x fewer workgroups.
+ *  Which is faster is hardware-dependent and NOT yet measured on a real GPU:
+ *  on the SwiftShader software adapter 'io' is 2-3x faster (its workgroup
+ *  barriers are expensive). Run `npm run bench` on the target hardware and
+ *  pick per shape; the bundle loader's `transpose` option produces 'oi'.
  *  Note `output_projection` kernels in the checkpoint ([d, n, h], contracted
  *  over n,h) are already 'oi'; q/k/v projections ([d, n, h], contracted over
  *  d) and Dense kernels ([in, out]) are 'io'.

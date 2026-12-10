@@ -39,7 +39,7 @@ import type {Gpu} from '../gpu/device.js';
 import {bindView, numel, type Tensor} from '../gpu/buffers.js';
 import {ParamStruct} from '../gpu/params.js';
 import {grid1d, type Dispatch} from '../gpu/plan.js';
-import {buildDispatch, check, checkDtype, checkNoAlias, dummyTensor, wgslLoader} from './common.js';
+import {buildDispatch, check, checkDtype, checkNoAlias, dummyRwTensor, dummyTensor, wgslLoader} from './common.js';
 
 export type NormKind = 'rms' | 'layer' | 'none';
 
@@ -123,9 +123,8 @@ export async function normResidual(gpu: Gpu, a: NormArgs): Promise<Dispatch> {
 
   const d = dummyTensor(gpu);
   const xb = bindView(gpu, a.x);
-  const rb = bindView(gpu, a.residual ?? d);
-  // Only bind a separate output buffer when there is one.
-  const yb = bindView(gpu, a.out ?? d);
+  const rb = bindView(gpu, a.residual ?? dummyRwTensor(gpu, 0));
+  const yb = bindView(gpu, a.out ?? dummyRwTensor(gpu, 1));
   const s1 = bindView(gpu, n1.scale ?? d);
   const b1 = bindView(gpu, n1.bias ?? d);
   const s2 = bindView(gpu, n2.scale ?? d);
@@ -249,12 +248,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec
   lid = li;
   let row = wid.x + wid.y * nwg.x;
   // Uniform control flow: no early return before barriers.
-  let active = row < p.rows;
-  let rr = select(0u, row, active);
+  let in_range = row < p.rows;
+  let rr = select(0u, row, in_range);
   let xb = p.x_off + rr * p.x_stride;
   let rbase = p.r_off + rr * p.r_stride;
   let yb = p.y_off + rr * p.y_stride;
-  if (active) {${body}
+  if (in_range) {${body}
   }
 }
 `;

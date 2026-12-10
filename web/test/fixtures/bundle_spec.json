@@ -1,0 +1,19 @@
+{
+  "comment": "Synthetic bundle fixtures. value[i] = (i % mod) * a + b, cast to dtype. Written by scripts/fixtures.mjs (JS writer) and, when the repo venv exists, by web/tools/bundle.py (test/fixtures/make_py_fixture.py).",
+  "shard_bytes": 4096,
+  "tensors": [
+    {"name": "f32_matrix", "dtype": "float32", "shape": [3, 5], "a": 0.375, "b": -2.5, "mod": 1000},
+    {"name": "f16_odd", "dtype": "float16", "shape": [7], "a": 0.25, "b": -1.0, "mod": 1000},
+    {"name": "f16_matrix", "dtype": "float16", "shape": [24, 40], "a": 0.125, "b": -4.0, "mod": 64},
+    {"name": "i32_vec", "dtype": "int32", "shape": [9], "a": 7, "b": -50, "mod": 1000},
+    {"name": "u32_vec", "dtype": "uint32", "shape": [4], "a": 1000000, "b": 3, "mod": 1000},
+    {"name": "i16_vec", "dtype": "int16", "shape": [5], "a": -300, "b": 17, "mod": 1000},
+    {"name": "u16_vec", "dtype": "uint16", "shape": [3], "a": 20000, "b": 1, "mod": 1000},
+    {"name": "i8_vec", "dtype": "int8", "shape": [6], "a": -20, "b": 50, "mod": 1000},
+    {"name": "u8_vec", "dtype": "uint8", "shape": [10], "a": 25, "b": 0, "mod": 1000},
+    {"name": "scalar", "dtype": "float32", "shape": [], "a": 0, "b": 3.5, "mod": 1},
+    {"name": "big_kernel", "dtype": "float32", "shape": [48, 32], "a": 0.01, "b": -0.5, "mod": 97},
+    {"name": "after_big", "dtype": "float32", "shape": [2, 3, 4], "a": 1.5, "b": 0.0, "mod": 1000}
+  ],
+  "meta": {"model": "fixture", "nested": {"x": [1, 2, 3]}}
+}
