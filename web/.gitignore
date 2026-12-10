@@ -1,0 +1,6 @@
+# Exported weight bundles and golden test vectors are generated locally
+# (see tools/); they are large and never committed.
+/models/
+/testdata/
+node_modules/
+dist/
