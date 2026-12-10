@@ -59,8 +59,15 @@
  *  - `writeBack`: writes the processed logits (after soft cap and CFG) back
  *    over the input range, so tests and debugging see what the draw saw.
  *
- * top-k threshold: exact k-th largest value by a 32-step bitwise search on
- * order-preserving u32 keys (count(key >= candidate) >= k), no sorting.
+ * top-k threshold: exact k-th largest value on order-preserving u32 keys,
+ * no sorting: an MSB-first radix search, 4 bits per round (8 rounds), where
+ * each round histograms the keys that share the threshold's prefix by their
+ * next digit (workgroup atomics, triple-buffered so a round needs a single
+ * barrier) and keeps the largest digit d with count(key >= prefix|d) >= k.
+ * Then a two-level (16 x 16) argmax. 11 workgroup barriers in total
+ * (previously a 1-bit-per-round search: 3 barriers x 32 rounds + an 8-level
+ * tree). Counts are exact integers and the argmax is an order-independent
+ * (max value, lowest index) reduction, so results are unchanged.
  */
 
 import type {Gpu} from '../gpu/device.js';
@@ -133,6 +140,91 @@ ${[6, 5, 4, 3, 2, 1, 0].map((n) => `  s = s * z2 + ${ATANH_COEFFS[n]};`).join('\
 }
 fn gumbel(seed: u32, frame: u32, level: u32, i: u32) -> f32 {
   return -log(neg_log_uniform(hash_uniform(seed, frame, level, i)));
+}
+`;
+
+/**
+ * WGSL: top-k threshold search and workgroup argmax shared by the sampling
+ * kernels. Needs `const WG: u32 = 256u;` and `const PER: u32` (values per
+ * thread, element i = lid + j * WG) declared by the including shader.
+ *   fkey(x)                          order-preserving f32 -> u32 key
+ *   topk_threshold(&v, &valid, k, lid) -> exact k-th largest key (k < count)
+ *   argmax_wg(value, index, lid)     -> index of the max value (lowest index on ties)
+ * Both functions contain barriers: call them in uniform control flow.
+ */
+export const WGSL_TOPK = /* wgsl */ `
+var<workgroup> hist: array<atomic<u32>, 192>;
+var<workgroup> rv: array<f32, 256>;
+var<workgroup> ri: array<u32, 256>;
+var<workgroup> rv2: array<f32, 16>;
+var<workgroup> ri2: array<u32, 16>;
+// Order-preserving map f32 -> u32 (larger float => larger key).
+fn fkey(x: f32) -> u32 {
+  let b = bitcast<u32>(x);
+  return select(b | 0x80000000u, ~b, (b & 0x80000000u) != 0u);
+}
+// Largest t with count(key >= t) >= k, MSB first, one 4-bit digit per round.
+// hist = 3 rotating buffers x 4 copies (lid % 4, less contention) x 16 bins;
+// round r fills buffer r % 3 and clears buffer (r + 1) % 3, whose last
+// readers (round r - 2) are separated from the clear by round r - 1's barrier.
+fn topk_threshold(v: ptr<function, array<f32, PER>>, valid: ptr<function, array<bool, PER>>, k: u32, lid: u32) -> u32 {
+  if (lid < 64u) { atomicStore(&hist[lid], 0u); }
+  workgroupBarrier();
+  var thresh = 0u;
+  let copy = (lid & 3u) * 16u;
+  for (var r = 0u; r < 8u; r++) {
+    let shift = 28u - 4u * r;
+    let hb = (r % 3u) * 64u;
+    var hi_mask = 0u;
+    if (r > 0u) { hi_mask = 0xffffffffu << (shift + 4u); }
+    let hi_t = thresh & hi_mask;
+    for (var j = 0u; j < PER; j++) {
+      if ((*valid)[j]) {
+        let key = fkey((*v)[j]);
+        let hi_k = key & hi_mask;
+        var m = 0u;
+        if (hi_k > hi_t) { m = 15u; } else if (hi_k == hi_t) { m = (key >> shift) & 15u; }
+        if (m > 0u) { atomicAdd(&hist[hb + copy + m], 1u); }
+      }
+    }
+    if (lid < 64u) { atomicStore(&hist[((r + 1u) % 3u) * 64u + lid], 0u); }
+    workgroupBarrier();
+    var acc = 0u;
+    var digit = 0u;
+    for (var b = 15u; b > 0u; b--) {
+      acc += atomicLoad(&hist[hb + b]) + atomicLoad(&hist[hb + 16u + b])
+           + atomicLoad(&hist[hb + 32u + b]) + atomicLoad(&hist[hb + 48u + b]);
+      if (acc >= k) { digit = b; break; }
+    }
+    thresh = thresh | (digit << shift);
+  }
+  return thresh;
+}
+fn argmax_better(ov: f32, oi: u32, bv: f32, bi: u32) -> bool {
+  return ov > bv || (ov == bv && oi < bi);
+}
+fn argmax_wg(best: f32, besti: u32, lid: u32) -> u32 {
+  rv[lid] = best;
+  ri[lid] = besti;
+  workgroupBarrier();
+  if (lid < 16u) {
+    var bv = rv[lid * 16u];
+    var bi = ri[lid * 16u];
+    for (var i = 1u; i < 16u; i++) {
+      let ov = rv[lid * 16u + i];
+      let oi = ri[lid * 16u + i];
+      if (argmax_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    }
+    rv2[lid] = bv;
+    ri2[lid] = bi;
+  }
+  workgroupBarrier();
+  var bv = rv2[0];
+  var bi = ri2[0];
+  for (var i = 1u; i < 16u; i++) {
+    if (argmax_better(rv2[i], ri2[i], bv, bi)) { bv = rv2[i]; bi = ri2[i]; }
+  }
+  return bi;
 }
 `;
 
@@ -284,15 +376,9 @@ ${SamplingStruct.wgsl}
 @group(0) @binding(7) var<storage, read_write> IdxOut: array<${o.indexOut ?? 'f32'}>;
 ${WGSL_COMMON}
 ${WGSL_GUMBEL}
+const WG: u32 = ${WG}u;
 const PER: u32 = ${P}u;
-var<workgroup> cnt: atomic<u32>;
-var<workgroup> rv: array<f32, ${WG}>;
-var<workgroup> ri: array<u32, ${WG}>;
-// Order-preserving map f32 -> u32 (larger float => larger key).
-fn fkey(x: f32) -> u32 {
-  let b = bitcast<u32>(x);
-  return select(b | 0x80000000u, ~b, (b & 0x80000000u) != 0u);
-}
+${WGSL_TOPK}
 @compute @workgroup_size(${WG})
 fn main(@builtin(local_invocation_index) lid: u32) {
   var v: array<f32, ${P}>;
@@ -319,20 +405,7 @@ fn main(@builtin(local_invocation_index) lid: u32) {
   // ---- top-k threshold (exact k-th largest key), k = clamp(top_k, 1, count) ----
   let k = u32(clamp(sp.top_k, 1, i32(p.count)));
   var thresh = 0u;
-  if (!greedy && k < p.count) {
-    for (var bit = 31i; bit >= 0; bit--) {
-      let cand = thresh | (1u << u32(bit));
-      if (lid == 0u) { atomicStore(&cnt, 0u); }
-      workgroupBarrier();
-      var c = 0u;
-      for (var j = 0u; j < PER; j++) { if (valid[j] && fkey(v[j]) >= cand) { c++; } }
-      if (c > 0u) { atomicAdd(&cnt, c); }
-      workgroupBarrier();
-      let total = atomicLoad(&cnt);
-      workgroupBarrier();
-      if (total >= k) { thresh = cand; }
-    }
-  }
+  if (!greedy && k < p.count) { thresh = topk_threshold(&v, &valid, k, lid); }
   // ---- Gumbel-max (or argmax) ----
   let step = ${o.counter ? 'State[p.s_idx] + ' : ''}p.step_add;
   var best = -3.4e38;
@@ -345,19 +418,9 @@ fn main(@builtin(local_invocation_index) lid: u32) {
       if (s > best) { best = s; besti = i; }
     }
   }
-  rv[lid] = best;
-  ri[lid] = besti;
-  workgroupBarrier();
-  for (var s = ${WG / 2}u; s > 0u; s >>= 1u) {
-    if (lid < s) {
-      let ov = rv[lid + s];
-      let oi = ri[lid + s];
-      if (ov > rv[lid] || (ov == rv[lid] && oi < ri[lid])) { rv[lid] = ov; ri[lid] = oi; }
-    }
-    workgroupBarrier();
-  }
+  let wi = argmax_wg(best, besti, lid);
   if (lid == 0u) {
-    let idx = select(ri[0], 0u, ri[0] == 0xffffffffu);
+    let idx = select(wi, 0u, wi == 0xffffffffu);
     var tok = i32(p.start + idx) + p.out_add;
     ${o.forced ? 'let f = Forced[p.f_off]; if (f >= 0) { tok = f; }' : ''}
     Tok[p.t_off] = ${o.tokType}(tok);

@@ -1,0 +1,41 @@
+<!doctype html>
+<!-- Copyright 2026 Google LLC. Licensed under the Apache License, Version 2.0. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>mrt-web model benchmark</title>
+  <link rel="icon" href="data:,">
+  <style>
+    body { font: 14px/1.45 system-ui, sans-serif; margin: 20px auto; max-width: 1000px; padding: 0 20px; color: #1d232b; }
+    h1 { font-size: 20px; }
+    pre { font: 12px/1.4 ui-monospace, monospace; background: #f6f7f9; padding: 10px; border-radius: 6px; white-space: pre-wrap; }
+    table { border-collapse: collapse; margin: 8px 0; font-variant-numeric: tabular-nums; }
+    th, td { border-bottom: 1px solid #e1e4e8; padding: 4px 10px; text-align: right; }
+    th:first-child, td:first-child { text-align: left; }
+    th { font-size: 12px; color: #69727d; font-weight: 600; }
+    textarea { width: 100%; height: 180px; font: 11px ui-monospace, monospace; }
+    .good { color: #1a7f37; } .bad { color: #c62828; } .muted { color: #69727d; font-size: 12.5px; }
+    button { font: inherit; padding: 4px 12px; }
+  </style>
+</head>
+<body>
+  <h1>mrt2_small model benchmark (WebGPU)</h1>
+  <p class="muted">Times the Depthformer, the codec and the composed engine after warm-up, for the f16 and f32 weights.
+    Query parameters: <code>?frames=50&amp;warmup=5&amp;variants=f16,f32</code>. Keep this tab in the foreground while it runs.
+    Status: <strong id="status">running…</strong></p>
+  <div id="summary"></div>
+  <h2 style="font-size:15px">Result JSON <button id="copy">Copy</button></h2>
+  <p class="muted">Please paste this back to us.</p>
+  <textarea id="json" readonly placeholder="(appears when the run finishes)"></textarea>
+  <h2 style="font-size:15px">Log</h2>
+  <pre id="out"></pre>
+  <script>
+    document.getElementById('copy').onclick = async () => {
+      const t = document.getElementById('json');
+      t.select();
+      try { await navigator.clipboard.writeText(t.value); } catch { document.execCommand('copy'); }
+    };
+  </script>
+  <script type="module" src="/dist/bench/model.js"></script>
+</body>
+</html>

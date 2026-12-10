@@ -236,13 +236,37 @@ def _read_bundle(directory):
   return manifest['meta'], tensors
 
 
+def dequantize_q8(packed, scales):
+  """8-bit bundle matrix (`<name>.q`, `<name>.qs`) -> float32 [out, in].
+
+  W[n, k] = int8 byte (k % 4) of word packed[n, k // 4] (little-endian)
+  * scales[n, k // group]: one exact float32 product per weight. This is the
+  reference the GPU q8 path is tested against (the GPU sums
+  s * sum_k q_k x_k per group: the same math up to float32 round-off).
+  """
+  n = packed.shape[0]
+  q = np.ascontiguousarray(packed.astype('<u4')).view(np.int8).reshape(n, -1)
+  g = scales.shape[1]
+  return (q.astype(F32).reshape(n, g, -1)
+          * scales.astype(F32)[..., None]).reshape(n, -1)
+
+
 class Weights:
-  """Bundle tensors upcast to float32, plus the bundle meta."""
+  """Bundle tensors upcast to float32, plus the bundle meta.
+
+  Reads the float32, float16 and 8-bit ("q8", see depthformer_export.py)
+  bundles; q8 matrices are dequantized to float32 (`dequantize_q8`).
+  """
 
   def __init__(self, directory):
     self.meta, tensors = _read_bundle(directory)
     self.t = {}
     for name, arr in tensors.items():
+      if name.endswith('.qs'):
+        continue
+      if name.endswith('.q'):
+        self.t[name[:-2]] = dequantize_q8(arr, tensors[name + 's'])
+        continue
       self.t[name] = np.ascontiguousarray(arr, dtype=F32)
     m = self.meta
     self.num_t_layers = m['temporal']['num_layers']

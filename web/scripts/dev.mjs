@@ -15,13 +15,15 @@
  */
 
 // npm run dev [-- --port=8080]
-// esbuild watch (library, tests, bench) + static server for web/.
-//   http://localhost:8080/test/index.html    tests in your browser
+// esbuild watch (library, tests, benchmarks, demo) + static server for web/.
+//   http://localhost:8080/demo/              the demo (needs exported weights)
+//   http://localhost:8080/bench/model.html   model benchmark
 //   http://localhost:8080/bench/index.html   micro-benchmarks
+//   http://localhost:8080/test/index.html    tests in your browser
 // Reload the page after saving; rebuilds take ~100 ms.
 
 import * as esbuild from 'esbuild';
-import {benchBuildOptions, libBuildOptions, testBuildOptions, WEB} from './build.mjs';
+import {benchBuildOptions, demoBuildOptions, libBuildOptions, testBuildOptions, WEB} from './build.mjs';
 import {makeFixtures} from './fixtures.mjs';
 import {serve} from './server.mjs';
 
@@ -30,7 +32,10 @@ const port = portArg ? Number(portArg.slice(7)) : 8080;
 
 makeFixtures({quiet: true});
 // Note: new *.test.ts files are picked up on restart (the test entry is generated).
-const ctxs = await Promise.all([libBuildOptions(), testBuildOptions(), benchBuildOptions()].map((o) => esbuild.context(o)));
+const ctxs = await Promise.all([libBuildOptions(), testBuildOptions(), benchBuildOptions(), demoBuildOptions()].map((o) => esbuild.context(o)));
 await Promise.all(ctxs.map((c) => c.watch()));
 const {url} = await serve(WEB, {port});
-console.log(`serving ${WEB}\n  ${url}/test/index.html\n  ${url}/bench/index.html\nwatching for changes (Ctrl-C to stop)`);
+console.log(
+  `serving ${WEB}\n  ${url}/demo/              demo\n  ${url}/bench/model.html   model benchmark\n` +
+    `  ${url}/bench/index.html   micro-benchmarks\n  ${url}/test/index.html    tests\nwatching for changes (Ctrl-C to stop)`,
+);

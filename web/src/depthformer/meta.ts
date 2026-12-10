@@ -49,6 +49,8 @@ export interface DepthformerMeta {
   component: string;
   layout_version: number;
   dtype: string;
+  /** 8-bit bundles only (see depthformer_export.py). */
+  quantization?: {scheme: string; group_size: number; scale_dtype: string; quantized: string[]} | null;
   conditioning: CondMeta;
   encoder: {
     model_dim: number;
@@ -111,5 +113,6 @@ export function parseDepthformerMeta(meta: Record<string, unknown>): Depthformer
   need(m.conditioning.cond_channel_row_base.length === m.encoder.cond_channels, 'cond_channel_row_base length');
   need(m.encoder.style_channels + m.encoder.cond_channels === m.conditioning.num_tokens, 'conditioning channel count');
   need(m.depth.past_horizon >= m.target.num_levels, 'depth past horizon must cover all levels');
+  if (m.quantization) need(m.quantization.scheme === 'int8_symmetric_group', `unsupported quantization ${m.quantization.scheme}`);
   return m;
 }

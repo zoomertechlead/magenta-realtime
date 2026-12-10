@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-// Build: library bundle, test bundle and bench bundle (esbuild).
+// Build (esbuild): library bundle, test bundle, benchmark pages, demo page,
+// engine Worker and AudioWorklet modules.
 //   node scripts/build.mjs            build everything into dist/
 // Also exports helpers used by test.mjs / bench.mjs / dev.mjs.
 
@@ -74,7 +75,24 @@ export function testBuildOptions() {
 }
 
 export function benchBuildOptions() {
-  return {...common, entryPoints: [path.join(WEB, 'bench', 'bench.ts')], outfile: path.join(DIST, 'bench', 'bench.js')};
+  return {
+    ...common,
+    entryPoints: {'bench/bench': path.join(WEB, 'bench', 'bench.ts'), 'bench/model': path.join(WEB, 'bench', 'model.ts')},
+    outdir: DIST,
+  };
+}
+
+/** Demo page, engine Worker and AudioWorklet modules. */
+export function demoBuildOptions() {
+  return {
+    ...common,
+    entryPoints: {
+      'demo/demo': path.join(WEB, 'demo', 'demo.ts'),
+      'engine/engine-worker': path.join(WEB, 'src', 'engine', 'worker.ts'),
+      'engine/player-worklet': path.join(WEB, 'src', 'engine', 'player-worklet.ts'),
+    },
+    outdir: DIST,
+  };
 }
 
 export function libBuildOptions() {
@@ -89,15 +107,22 @@ export async function buildBench() {
   await esbuild.build(benchBuildOptions());
 }
 
+export async function buildDemo() {
+  await esbuild.build(demoBuildOptions());
+}
+
 export async function buildAll() {
   const t0 = Date.now();
-  await Promise.all([esbuild.build(libBuildOptions()), buildTests(), buildBench()]);
+  await Promise.all([esbuild.build(libBuildOptions()), buildTests(), buildBench(), buildDemo()]);
   return Date.now() - t0;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const ms = await buildAll();
-  const files = ['mrt-web.js', 'test/tests.js', 'bench/bench.js'].map((f) => {
+  const files = [
+    'mrt-web.js', 'test/tests.js', 'bench/bench.js', 'bench/model.js', 'demo/demo.js',
+    'engine/engine-worker.js', 'engine/player-worklet.js',
+  ].map((f) => {
     const st = fs.statSync(path.join(DIST, f));
     return `dist/${f} (${(st.size / 1024).toFixed(0)} KiB)`;
   });

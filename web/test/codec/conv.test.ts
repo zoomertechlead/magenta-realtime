@@ -28,7 +28,7 @@ import {writeTensor, type Tensor} from '../../src/gpu/buffers.js';
 import {Plan} from '../../src/gpu/plan.js';
 import {CounterSet, advanceCounters} from '../../src/kernels/state.js';
 import {conv2dCausalRef, convTransposeCausalRef, eluRef} from '../../src/codec/debug.js';
-import {ringElements, ringSlot, streamConv, streamConvMacs, type RingView, type TileConfig} from '../../src/codec/conv.js';
+import {defaultTile, ringElements, ringSlot, streamConv, streamConvMacs, type RingView, type TileConfig} from '../../src/codec/conv.js';
 import {floatToInt16, floatToInt16Packed, istftSynthesis, overlapAddInterleaved} from '../../src/codec/istft.js';
 import {assert, expectClose, expectEqual, randArray, runPlan, test, type TestContext} from '../../src/testing/index.js';
 
@@ -44,6 +44,8 @@ interface Case {
   sf: number;
   pf: number;
   elu: boolean;
+  /** Store ELU(y). */
+  eluOut?: boolean;
   f16?: boolean;
   splitK?: number;
   /** Output channels per output group (channel split). Default Cout. */
@@ -114,7 +116,7 @@ async function runCase(t: TestContext, c: Case): Promise<void> {
   const step = counters.counter('step');
   const scratch = t.zeros([1 << 20]);
   const built = await streamConv(gpu, {
-    label: 'test_conv', x, elu: c.elu, weight: w, bias, stride: [st, sf], padF: pf, y,
+    label: 'test_conv', x, elu: c.elu, eluOut: c.eluOut, weight: w, bias, stride: [st, sf], padF: pf, y,
     residual: res && c.residual ? {src: res, upsample: c.residual} : undefined,
     counter: step, scratch, splitK: c.splitK, tile: c.tile,
   });
@@ -158,6 +160,7 @@ async function runCase(t: TestContext, c: Case): Promise<void> {
         ref[((g * To + ot) * Fo + of) * Cout + co] += rs[((g * (To / ut) + Math.floor(ot / ut)) * (Fo / uf) + Math.floor(of / uf)) * Cout + co];
       }
     }
+    if (c.eluOut) ref = eluRef(ref);
     // Undo the channel split: y groups (g * Cout/csplit + co/csplit).
     const got = fromRing(y, await t.readF32(y.t), s);
     const gotC = new Float32Array(G * To * Fo * Cout);
@@ -171,7 +174,7 @@ async function runCase(t: TestContext, c: Case): Promise<void> {
     }
     expectClose(gotC, ref, {atol: 2e-5, rtol: 2e-4, label: `step ${s}`, shape: [G, To, Fo, Cout]});
   }
-  t.log(`G${G} T${T} F${F} ${Cin}->${Cout} k${kt}x${kf} s${st}x${sf} pf${pf}: splitK ${built.splitK}, ${built.dispatches.length} dispatches, ${streamConvMacs({x, weight: w, stride: [st, sf], padF: pf})} MAC`);
+  t.log(`G${G} T${T} F${F} ${Cin}->${Cout} k${kt}x${kf} s${st}x${sf} pf${pf}: tile ${JSON.stringify(built.tile)}, ${built.dispatches.length} dispatches, ${streamConvMacs({x, weight: w, stride: [st, sf], padF: pf})} MAC`);
 }
 
 const cases: Array<[string, Case]> = [
@@ -185,15 +188,42 @@ const cases: Array<[string, Case]> = [
   ['conv 1x1 no ELU (shortcut)', {G: 2, T: 4, F: 9, Cin: 32, Cout: 64, kt: 1, kf: 1, st: 1, sf: 1, pf: 0, elu: false, seed: 8}],
   ['conv 3x3 residual upsampled 2x2 + channel split + split-K', {G: 1, T: 2, F: 5, Cin: 64, Cout: 128, kt: 3, kf: 3, st: 1, sf: 1, pf: 1, elu: true, residual: [2, 1], csplit: 64, splitK: 4, seed: 9}],
   ['conv 3x3 Cout=8 (small tile)', {G: 2, T: 4, F: 3, Cin: 16, Cout: 8, kt: 3, kf: 3, st: 1, sf: 1, pf: 1, elu: true, seed: 10}],
+  // ---- explicit tiles: every K-loop variant ----
+  ['tiled phase-2 tile, split-K 2', {G: 2, T: 4, F: 10, Cin: 64, Cout: 64, kt: 3, kf: 3, st: 1, sf: 1, pf: 1, elu: true, splitK: 2, tile: defaultTile(64), seed: 11}],
+  ['tiled 32x64 pm 4, W from global, tk 2', {G: 2, T: 4, F: 10, Cin: 64, Cout: 64, kt: 3, kf: 3, st: 1, sf: 1, pf: 1, elu: true, tile: {mode: 'tiled', tx: 16, ty: 8, tk: 2, pm: 4, pn: 4, kc: 16, wsmem: false}, seed: 12}],
+  ['tiled pm 2 (scalar reads) convT s1x3 f16', {G: 2, T: 4, F: 7, Cin: 16, Cout: 32, kt: 3, kf: 6, st: 1, sf: 3, pf: 4, elu: true, f16: true, tile: {mode: 'tiled', tx: 8, ty: 8, pm: 2, pn: 4, kc: 16}, seed: 13}],
+  ['halo conv 3x3 partial f tiles, W global, eluOut', {G: 2, T: 4, F: 10, Cin: 32, Cout: 64, kt: 3, kf: 3, st: 1, sf: 1, pf: 1, elu: true, eluOut: true, tile: {mode: 'halo', tx: 16, ty: 8, pm: 4, pn: 4, kc: 16, tmt: 4}, seed: 14}],
+  ['halo conv 3x3 W smem kc 8 tmt 2, split-K 2', {G: 2, T: 4, F: 10, Cin: 32, Cout: 64, kt: 3, kf: 3, st: 1, sf: 1, pf: 1, elu: true, splitK: 2, tile: {mode: 'halo', tx: 8, ty: 8, pm: 2, pn: 4, kc: 8, tmt: 2, wsmem: true}, seed: 15}],
+  ['halo convT k4x4 s2x2 + residual, tk 2', {G: 2, T: 2, F: 5, Cin: 64, Cout: 64, kt: 4, kf: 4, st: 2, sf: 2, pf: 2, elu: true, residual: [2, 2], tile: {mode: 'halo', tx: 16, ty: 4, tk: 2, pm: 4, pn: 4, kc: 16, tmt: 2}, seed: 16}],
+  ['halo convT k3x6 s1x3 f16 W smem', {G: 2, T: 4, F: 7, Cin: 16, Cout: 64, kt: 3, kf: 6, st: 1, sf: 3, pf: 4, elu: true, f16: true, tile: {mode: 'halo', tx: 16, ty: 4, pm: 4, pn: 4, kc: 8, tmt: 4, wsmem: true}, seed: 17}],
+  ['halo output conv 7x7 Cout=2, tk 4', {G: 2, T: 4, F: 20, Cin: 32, Cout: 2, kt: 7, kf: 7, st: 1, sf: 1, pf: 3, elu: true, steps: 5, tile: {mode: 'halo', tx: 1, ty: 32, tk: 4, pm: 1, pn: 2, kc: 16, tmt: 4}, seed: 18}],
+  ['direct conv 3x3 T=1 (iru), tk 4, split-K 2, extra slots', {G: 1, T: 1, F: 5, Cin: 128, Cout: 64, kt: 3, kf: 3, st: 1, sf: 1, pf: 1, elu: true, splitK: 2, extraSlots: 1, steps: 5, tile: {mode: 'direct', tx: 16, ty: 1, tk: 4, pm: 5, pn: 4, kc: 16}, seed: 19}],
+  ['direct conv 3x3 ty 2 + upsampled residual + channel split', {G: 1, T: 2, F: 5, Cin: 64, Cout: 128, kt: 3, kf: 3, st: 1, sf: 1, pf: 1, elu: true, residual: [2, 1], csplit: 64, tile: {mode: 'direct', tx: 8, ty: 2, tk: 8, pm: 5, pn: 4, kc: 16}, seed: 20}],
+  ['direct dense layer (1x1, 1 position) eluOut + residual, f16', {G: 1, T: 1, F: 1, Cin: 256, Cout: 128, kt: 1, kf: 1, st: 1, sf: 1, pf: 0, elu: false, eluOut: true, f16: true, residual: [1, 1], tile: {mode: 'direct', tx: 16, ty: 1, tk: 16, pm: 1, pn: 4, kc: 16}, seed: 21}],
+  ['direct convT k4x3 s2x1 pn 2', {G: 1, T: 1, F: 5, Cin: 32, Cout: 64, kt: 4, kf: 3, st: 2, sf: 1, pf: 1, elu: true, tile: {mode: 'direct', tx: 8, ty: 1, tk: 2, pm: 5, pn: 2, kc: 16}, seed: 22}],
 ];
 for (const [name, c] of cases) {
   test(`codec streamConv: ${name}`, (t) => runCase(t, c), {timeout: 120_000});
 }
 
-test('codec istft synthesis + overlap-add + int16 vs CPU over 3 steps (lookahead mask)', async (t) => {
+for (const [symmetric, compensated, T] of [[false, true, 4], [true, true, 4], [true, false, 4], [false, false, 4], [true, true, 8]] as const) {
+test(`codec istft synthesis${symmetric ? ' (symmetric basis)' : ''}${compensated ? '' : ' (plain f32 sums)'}${T !== 4 ? ` T=${T}` : ''} + overlap-add + int16 vs CPU over 3 steps (lookahead mask)`, async (t) => {
   const gpu = t.gpu;
-  const G = 2, T = 4, bins = 24, hop = 24, L = 48, LA = 6;
+  const G = 2, bins = 72, hop = 72, L = 144, LA = 6;
   const basisF = randArray(bins * 2 * L, 77, -0.1, 0.1);
+  if (symmetric) {
+    // basis[k, 0, L-n] = basis[k, 0, n], basis[k, 1, L-n] = -basis[k, 1, n], basis[k, 1, 0|L/2] = 0
+    for (let k = 0; k < bins; k++) {
+      for (let n = 0; n <= L / 2; n++) {
+        if (n > 0 && n < L / 2) {
+          basisF[(k * 2) * L + L - n] = basisF[(k * 2) * L + n];
+          basisF[(k * 2 + 1) * L + L - n] = -basisF[(k * 2 + 1) * L + n];
+        } else {
+          basisF[(k * 2 + 1) * L + n] = 0;
+        }
+      }
+    }
+  }
   const basis = t.tensor(basisF, [bins, 2, L]);
   const spec = t.zeros([G, T, bins, 2]);
   const frames = t.zeros([G, T, L]);
@@ -205,7 +235,7 @@ test('codec istft synthesis + overlap-add + int16 vs CPU over 3 steps (lookahead
   const step = counters.counter('step');
   const i16spec = {gain: 0.5, scale: 32767.5, offset: -0.5};
   const plan = new Plan('t').add(
-    await istftSynthesis(gpu, {spec, basis, frames, groups: G, framesPerStep: T, lookahead: LA, counter: step}),
+    await istftSynthesis(gpu, {spec, basis, frames, groups: G, framesPerStep: T, lookahead: LA, counter: step, symmetric, compensated}),
     await overlapAddInterleaved(gpu, {frames, tail, out: audio, groups: G, framesPerStep: T, hop}),
     await floatToInt16Packed(gpu, {x: audio, out: i16, spec: i16spec}),
     await advanceCounters(gpu, [step]),
@@ -242,6 +272,54 @@ test('codec istft synthesis + overlap-add + int16 vs CPU over 3 steps (lookahead
     expectEqual(got16, floatToInt16(gotAudio, i16spec), `int16 ${s}`);
   }
 });
+}
+
+// Ill-conditioned synthesis (pairs of identical basis rows with spectra
+// -x and x + d: terms cancel, |terms| ~ 1e4 x the result), as in the codec
+// (codec_short frame 1: sum |terms| ~ 600 x peak). Compensated (Dot2)
+// accumulation must be accurate to ~f64 level; plain f32 is only logged.
+for (const compensated of [true, false]) {
+test(`codec istft synthesis: ill-conditioned sums, ${compensated ? 'compensated' : 'plain f32 (logged only)'}`, async (t) => {
+  const gpu = t.gpu;
+  const G = 1, T = 2, bins = 256, L = 128, H = bins / 2;
+  const basisF = randArray(bins * 2 * L, 91, -1, 1);
+  const sp = new Float32Array(G * T * bins * 2);
+  const big = randArray(G * T * H * 2, 92, -1e4, 1e4);
+  const d = randArray(G * T * H * 2, 93, -1, 1);
+  for (let v = 0; v < G * T; v++) {
+    for (let k = 0; k < H; k++) {
+      for (let ri = 0; ri < 2; ri++) {
+        const i = (v * H + k) * 2 + ri;
+        sp[(v * bins + k) * 2 + ri] = -big[i];
+        sp[(v * bins + k + H) * 2 + ri] = big[i] + d[i];
+        if (v === 0) basisF.copyWithin(((k + H) * 2 + ri) * L, ((k * 2) + ri) * L, ((k * 2) + ri + 1) * L);
+      }
+    }
+  }
+  const basis = t.tensor(basisF, [bins, 2, L]);
+  const spec = t.tensor(sp, [G, T, bins, 2]);
+  const frames = t.zeros([G, T, L]);
+  const counters = new CounterSet(gpu, ['step']);
+  t.defer(() => counters.state.buffer.destroy());
+  await runPlan(gpu, new Plan('t').add(await istftSynthesis(gpu, {spec, basis, frames, groups: G, framesPerStep: T, lookahead: 0, counter: counters.counter('step'), compensated})));
+  const got = await t.readF32(frames);
+  let err = 0, peak = 0, cond = 0;
+  for (let v = 0; v < G * T; v++) {
+    for (let n = 0; n < L; n++) {
+      let a = 0, m = 0;
+      for (let r = 0; r < 2 * bins; r++) {
+        a += sp[v * 2 * bins + r] * basisF[r * L + n];
+        m += Math.abs(sp[v * 2 * bins + r] * basisF[r * L + n]);
+      }
+      err = Math.max(err, Math.abs(got[v * L + n] - a));
+      peak = Math.max(peak, Math.abs(a));
+      cond = Math.max(cond, m);
+    }
+  }
+  t.log(`sum |terms| / peak ${(cond / peak).toFixed(0)}, max abs error / peak ${(err / peak).toExponential(2)}`);
+  if (compensated) assert(err <= 1e-6 * peak, `compensated error ${err / peak} relative`);
+});
+}
 
 test('codec floatToInt16 CPU helper: clipping and half-to-even', () => {
   const spec = {gain: 0.5, scale: 32767.5, offset: -0.5};

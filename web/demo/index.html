@@ -1,0 +1,115 @@
+<!doctype html>
+<!-- Copyright 2026 Google LLC. Licensed under the Apache License, Version 2.0. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Magenta RealTime · WebGPU demo</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/demo/demo.css">
+</head>
+<body>
+  <header>
+    <h1>Magenta RealTime <span class="sub">mrt2_small on WebGPU</span></h1>
+    <div id="env" class="muted">checking WebGPU…</div>
+  </header>
+
+  <div id="nogpu" class="banner error" hidden></div>
+  <div id="error" class="banner error" hidden></div>
+  <div id="slow" class="banner warn" hidden></div>
+
+  <main>
+    <section class="card" id="load-card">
+      <h2>Model</h2>
+      <div class="row">
+        <label>Weights
+          <select id="variant">
+            <option value="f16">f16 (504 MB)</option>
+            <option value="f32">f32 (1004 MB)</option>
+          </select>
+        </label>
+        <button id="load" class="primary">Load model</button>
+      </div>
+      <div class="progress"><div id="bar"></div></div>
+      <div id="load-status" class="muted">Weights are cached by the browser after the first load.</div>
+    </section>
+
+    <section class="card" id="transport-card">
+      <h2>Playback</h2>
+      <div class="row">
+        <button id="start" class="primary" disabled>Start</button>
+        <button id="stop" disabled>Stop</button>
+        <button id="reset" disabled>Reset</button>
+        <label class="inline">Buffer target
+          <input id="lead" type="range" min="2" max="50" step="1" value="6">
+          <output id="lead-out">240 ms</output>
+        </label>
+      </div>
+      <dl class="metrics" id="metrics">
+        <div><dt>ms / frame</dt><dd id="m-ms">–</dd></div>
+        <div><dt>real-time factor</dt><dd id="m-rtf">–</dd></div>
+        <div><dt>buffer lead</dt><dd id="m-lead">–</dd></div>
+        <div><dt>underruns</dt><dd id="m-under">–</dd></div>
+        <div><dt>frames</dt><dd id="m-frames">–</dd></div>
+        <div><dt>latency</dt><dd id="m-lat">–</dd></div>
+        <div><dt>player</dt><dd id="m-state">–</dd></div>
+        <div><dt>level</dt><dd id="m-level">–</dd></div>
+      </dl>
+      <div class="row small">
+        <label class="inline"><input id="profile" type="checkbox"> GPU timing per model half</label>
+        <span id="m-gpu" class="muted"></span>
+      </div>
+      <div id="m-tokens" class="tokens muted"></div>
+    </section>
+
+    <section class="card" id="style-card">
+      <h2>Style</h2>
+      <div class="row">
+        <select id="style"></select>
+      </div>
+      <p class="muted small">Styles are precomputed MusicCoCa tokens of text prompts (no text encoder runs in the browser).</p>
+    </section>
+
+    <section class="card" id="sampling-card">
+      <h2>Sampling &amp; guidance</h2>
+      <div class="sliders">
+        <label>Temperature <input id="temperature" type="range" min="0" max="2" step="0.05" value="1.3"><output>1.3</output></label>
+        <label>Top-k <input id="topk" type="range" min="1" max="1024" step="1" value="40"><output>40</output></label>
+        <label>CFG style <input id="cfg-style" type="range" min="-1" max="7" step="0.2" value="3"><output>3.0</output></label>
+        <label>CFG notes <input id="cfg-notes" type="range" min="-1" max="7" step="0.2" value="1"><output>1.0</output></label>
+        <label>CFG drums <input id="cfg-drums" type="range" min="-1" max="7" step="1" value="1"><output>1</output></label>
+        <label>Seed <input id="seed" type="number" min="0" max="4294967295" step="1" value="0"></label>
+      </div>
+    </section>
+
+    <section class="card wide" id="notes-card">
+      <h2>Notes &amp; drums</h2>
+      <div class="row">
+        <label class="inline"><input id="notes-on" type="checkbox"> Pianoroll conditioning</label>
+        <span class="muted small">Off: notes masked (the model is free). On: held keys are notes, all other pitches are silent. Pressing a key turns it on.</span>
+      </div>
+      <div id="keyboard" class="keyboard" aria-label="piano keyboard"></div>
+      <div class="row small">
+        <span class="muted">Computer keys: <kbd>A</kbd>–<kbd>;</kbd> white, <kbd>W</kbd><kbd>E</kbd><kbd>T</kbd><kbd>Y</kbd><kbd>U</kbd><kbd>O</kbd><kbd>P</kbd> black, <kbd>Z</kbd>/<kbd>X</kbd> octave (<span id="octave">C3</span>), <kbd>Space</kbd> drum hit.</span>
+      </div>
+      <div class="row">
+        <label>Drums
+          <select id="drums">
+            <option value="-1">masked (free)</option>
+            <option value="0">none</option>
+            <option value="1">hit every frame</option>
+          </select>
+        </label>
+        <button id="hit">Drum hit</button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="muted small">
+    URL options: <code>?variant=f32</code> <code>&amp;worker=0</code> (run on the main thread) <code>&amp;port=1</code> (no SharedArrayBuffer)
+    <code>&amp;lead=6</code> <code>&amp;startFrames=3</code> <code>&amp;models=/models/mrt2_small</code>.
+    Model benchmark: <a href="/bench/model.html">/bench/model.html</a>.
+  </footer>
+  <script type="module" src="/dist/demo/demo.js"></script>
+</body>
+</html>

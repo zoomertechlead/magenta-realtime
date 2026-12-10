@@ -76,7 +76,17 @@ async function main() {
     });
     page.on('pageerror', (e) => console.log(c.red(`page error: ${e.message}`)));
     page.on('console', (m) => {
+      // Chromium logs every HTTP error as "Failed to load resource" without
+      // the URL; those are reported (with URL) by the response handler below.
+      if (m.type() === 'error' && /^Failed to load resource/.test(m.text())) return;
       if (m.type() === 'error' || flags.has('--verbose')) console.log(c.dim(`[browser ${m.type()}] ${m.text()}`));
+    });
+    page.on('response', (r) => {
+      if (r.status() < 400) return;
+      const p = new URL(r.url()).pathname;
+      // Deliberate: test/bundle "missing manifest gives a clear error".
+      const expected = p.startsWith('/dist/fixtures/does_not_exist/');
+      if (!expected || flags.has('--verbose')) console.log(c.dim(`[browser http ${r.status()}] ${p}${expected ? ' (expected)' : ''}`));
     });
     page.on('crash', () => {
       console.log(c.red('page crashed'));

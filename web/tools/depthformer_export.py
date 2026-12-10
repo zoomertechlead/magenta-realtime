@@ -15,14 +15,16 @@
 """Exports the mrt2_small Depthformer weights into a web tensor bundle.
 
 Usage:
-  python web/tools/depthformer_export.py                  # both (default)
+  python web/tools/depthformer_export.py                  # f32 + f16 (default)
   python web/tools/depthformer_export.py --dtype float32  # float32 only
   python web/tools/depthformer_export.py --dtype float16  # float16 only
+  python web/tools/depthformer_export.py --dtype q8       # 8-bit weights
 
-Writes `web/models/mrt2_small/depthformer/` (float32) and/or
-`web/models/mrt2_small/depthformer_f16/` (float16, same names and layout). The
-layout is exactly what `depthformer_golden.py` consumes; see its docstring
-for the math. All tensors are row-major. Conventions:
+Writes `web/models/mrt2_small/depthformer/` (float32),
+`web/models/mrt2_small/depthformer_f16/` (float16, same names and layout)
+and/or `web/models/mrt2_small/depthformer_q8/` (see "8-bit bundle" below).
+The layout is exactly what `depthformer_golden.py` consumes; see its
+docstring for the math. All tensors are row-major. Conventions:
 
 * Dense kernels are stored as `[out, in]` ("W"), so `y = W @ x (+ b)` and one
   output element is the dot product of one contiguous row with the input.
@@ -44,6 +46,27 @@ for the math. All tensors are row-major. Conventions:
   projection is linear so it commutes with the sum), giving `[12372, 256]`.
 
 Folding is done in float64 and rounded once to the output dtype.
+
+8-bit bundle (`--dtype q8`): every dense matrix of the temporal and depth
+stacks and the logits projection (all `[out, in]` matrices except the
+embedding tables, the attention sinks and the `--q8_exclude` list, default
+`dep.adapter`) is quantized to int8, symmetric, one float32 scale per group
+of 64 consecutive inputs of a row (`meta.quantization`):
+
+    s[n, g] = f32(max_k |W[n, 64 g + k]| / 127)      (1 if the group is 0)
+    q[n, k] = clip(round_half_even(W[n, k] / s[n, k // 64]), -127, 127)
+    W'[n, k] = q[n, k] * s[n, k // 64]                (dequantized, f32)
+
+stored as `<name>.q` (uint32 [out, in / 4], 4 int8 per word, little-endian:
+input k is byte k % 4 of word k // 4, two's complement) and `<name>.qs`
+(float32 [out, in / 64]). Everything else is float16, as in the f16 bundle.
+Why this scheme: per-group scales (as in the repo's MLX export, group 64)
+halve the error of per-row scales on this model; symmetric int8 keeps the
+GPU inner loop at one multiply per weight (affine scale+bias per group was
+measured only ~20% better in KL for twice the metadata); float32 scales
+because many group scales are below the float16 normal range (6.1e-5). The
+quality cost vs the float32 golden model is measured by
+`depthformer_make_testdata.py` and recorded in the q8 test bundle's meta.
 """
 
 import argparse
@@ -83,6 +106,10 @@ COND_SEGMENTS = (
 )
 
 
+Q8_GROUP = 64
+Q8_DEFAULT_EXCLUDE = ('dep.adapter',)
+
+
 def _softplus(x):
   return np.log1p(np.exp(-np.abs(x))) + np.maximum(x, 0)
 
@@ -99,6 +126,58 @@ class _CastDict(dict):
     if not np.all(np.isfinite(value)):
       raise ValueError(f'{key} overflows {self._dtype}')
     super().__setitem__(key, value)
+
+
+def quantize_q8(w, group=Q8_GROUP):
+  """float [N, K] -> (uint32 [N, K / 4] packed int8, float32 [N, K / group])."""
+  w = np.asarray(w, np.float64)
+  n, k = w.shape
+  assert k % group == 0 and group % 4 == 0, (w.shape, group)
+  wg = w.reshape(n, k // group, group)
+  amax = np.abs(wg).max(-1)
+  s = np.where(amax > 0, amax / 127.0, 1.0).astype(np.float32)
+  q = np.clip(np.rint(wg / s.astype(np.float64)[..., None]), -127, 127)
+  q = q.astype(np.int8).reshape(n, k)
+  packed = np.ascontiguousarray(q).view('<u4').reshape(n, k // 4)
+  return packed.astype(np.uint32), s
+
+
+def dequantize_q8(packed, scales):
+  """Inverse of quantize_q8 (float32, exactly q * s)."""
+  n = packed.shape[0]
+  q = np.ascontiguousarray(packed.astype('<u4')).view(np.int8).reshape(n, -1)
+  group = q.shape[1] // scales.shape[1]
+  return (q.astype(np.float32).reshape(n, scales.shape[1], group)
+          * scales.astype(np.float32)[..., None]).reshape(n, -1)
+
+
+class _Q8Dict(dict):
+  """Quantizes selected matrices to q8 on insertion, casts the rest to f16."""
+
+  def __init__(self, exclude):
+    super().__init__()
+    self._exclude = tuple(exclude)
+    self.shapes = {}
+
+  def _quantize(self, key, value):
+    return (value.ndim == 2 and key.startswith(('tmp.', 'dep.'))
+            and not key.endswith(('.sink_k', '.sink_v'))
+            and not key.startswith(self._exclude))
+
+  def __setitem__(self, key, value):
+    value = np.asarray(value)
+    self.shapes[key] = value.shape
+    if not np.all(np.isfinite(value)):
+      raise ValueError(f'{key} is not finite')
+    if self._quantize(key, value):
+      packed, scales = quantize_q8(value)
+      super().__setitem__(key + '.q', packed)
+      super().__setitem__(key + '.qs', scales)
+    else:
+      v = np.ascontiguousarray(value, dtype=np.float16)
+      if not np.all(np.isfinite(v)):
+        raise ValueError(f'{key} overflows float16')
+      super().__setitem__(key, v)
 
 
 class _Ckpt:
@@ -193,11 +272,25 @@ def build_meta(w, dtype):
       cond_rows.append(seg['row_base'] + c * seg['vocab_per_channel'])
   num_t = sum(1 for k in w if k.startswith('tmp.') and k.endswith('.ffn.b2'))
   num_d = sum(1 for k in w if k.startswith('dep.') and k.endswith('.ffn.b2'))
+  quant = None
+  if dtype == 'q8':
+    quant = {
+        'scheme': 'int8_symmetric_group',
+        'group_size': Q8_GROUP,
+        'scale_dtype': 'float32',
+        'data': '<name>.q uint32 [out, in/4]: input k = byte k%4 of word '
+                'k//4 (little-endian), int8 two\'s complement in [-127, 127]',
+        'scales': '<name>.qs float32 [out, in/group_size]',
+        'dequantized': 'W[n, k] = q[n, k] * scales[n, k // group_size]',
+        'quantized': sorted(k[:-2] for k in w if k.endswith('.q')),
+        'other_tensors': 'float16',
+    }
   return {
       'model': 'mrt2_small',
       'component': 'depthformer',
       'layout_version': 1,
       'dtype': dtype,
+      'quantization': quant,
       'producer': 'web/tools/depthformer_export.py',
       'spec': 'web/tools/depthformer_golden.py',
       'frame_rate_hz': 25,
@@ -277,9 +370,9 @@ def build_meta(w, dtype):
   }
 
 
-def export(ckpt_path, out_dir, dtype):
+def export(ckpt_path, out_dir, dtype, q8_exclude=Q8_DEFAULT_EXCLUDE):
   ck = _Ckpt(ckpt_path)
-  w = _CastDict(dtype)
+  w = _Q8Dict(q8_exclude) if dtype == 'q8' else _CastDict(dtype)
   # --- Encoder --------------------------------------------------------------
   e = 'encoder/body/'
   style = ck(e + 'layers_1/branched_mulan_embedder/mulan_embedder/'
@@ -331,40 +424,45 @@ def export(ckpt_path, out_dir, dtype):
   tm, dm = meta['temporal'], meta['depth']
   assert tm['num_layers'] == 12 and dm['num_layers'] == 2, meta
   hd = tm['num_heads'] * tm['head_dim']
-  assert w['tmp.0.sa.wqkv'].shape == (3 * hd, tm['model_dim'])
-  assert w['tmp.0.xa.wkv'].shape == (2 * hd, tm['cross_source_dim'])
-  assert w['dep.0.sa.wqkv'].shape == (
+  shape = (w.shapes if dtype == 'q8' else {k: v.shape for k, v in w.items()})
+  assert shape['tmp.0.sa.wqkv'] == (3 * hd, tm['model_dim'])
+  assert shape['tmp.0.xa.wkv'] == (2 * hd, tm['cross_source_dim'])
+  assert shape['dep.0.sa.wqkv'] == (
       3 * dm['num_heads'] * dm['head_dim'], dm['model_dim'])
-  assert w['dec.embed'].shape == (meta['target']['vocab_size'], 1024)
-  assert w['enc.style_table'].shape == (12 * 1031, 256)
-  assert w['enc.cond_table'].shape[0] >= (
+  assert shape['dec.embed'] == (meta['target']['vocab_size'], 1024)
+  assert shape['enc.style_table'] == (12 * 1031, 256)
+  assert shape['enc.cond_table'][0] >= (
       meta['conditioning']['cond_channel_row_base'][-1] + 15)
 
   total = 0
   with bundle.BundleWriter(out_dir, meta=meta) as wr:
     for name, arr in w.items():  # insertion order = execution order
       wr.add(name, arr)
-      total += arr.size
-  print(f'Wrote {len(w)} tensors, {total:,} params ({dtype}) to {out_dir}')
+      total += arr.nbytes
+  print(f'Wrote {len(w)} tensors, {total / 1e6:.1f} MB ({dtype}) to {out_dir}')
 
 
 def main():
   p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
   p.add_argument('--checkpoint', default=str(_DEFAULT_CKPT))
   p.add_argument('--dtype', default='all',
-                 choices=['all', 'float32', 'float16'])
+                 choices=['all', 'float32', 'float16', 'q8'])
   p.add_argument('--out', default=None,
                  help='Output directory (only with a single --dtype).')
+  p.add_argument('--q8_exclude', default=','.join(Q8_DEFAULT_EXCLUDE),
+                 help='Comma-separated tensor name prefixes kept in float16 '
+                      'in the q8 bundle (e.g. "dep." keeps the whole depth '
+                      'decoder in float16).')
   args = p.parse_args()
   dtypes = ['float32', 'float16'] if args.dtype == 'all' else [args.dtype]
   if args.out and len(dtypes) > 1:
-    p.error('--out needs --dtype float32 or float16')
+    p.error('--out needs a single --dtype')
+  dirs = {'float32': 'depthformer', 'float16': 'depthformer_f16',
+          'q8': 'depthformer_q8'}
+  exclude = tuple(x for x in args.q8_exclude.split(',') if x)
   for dtype in dtypes:
-    out = args.out or str(
-        _REPO / 'web/models/mrt2_small'
-        / ('depthformer' if dtype == 'float32' else 'depthformer_f16')
-    )
-    export(args.checkpoint, out, dtype)
+    out = args.out or str(_REPO / 'web/models/mrt2_small' / dirs[dtype])
+    export(args.checkpoint, out, dtype, exclude)
 
 
 if __name__ == '__main__':

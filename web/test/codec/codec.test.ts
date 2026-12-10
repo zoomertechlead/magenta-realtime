@@ -30,7 +30,7 @@ import {createTensor, writeTensor, type Tensor} from '../../src/gpu/buffers.js';
 import {regionOf} from '../../src/gpu/readback.js';
 import {StepRunner} from '../../src/gpu/runner.js';
 import {GpuProfiler} from '../../src/gpu/timing.js';
-import {Codec, uploadCodecWeights, type CodecMeta} from '../../src/codec/codec.js';
+import {Codec, uploadCodecWeights, type CodecMeta, type CodecWeightPrecision} from '../../src/codec/codec.js';
 import {convTCarryFromHistory, maxAbsDiff, snrDb} from '../../src/codec/debug.js';
 import {floatToInt16} from '../../src/codec/istft.js';
 import {
@@ -46,10 +46,10 @@ import {
 const F32 = 'mrt2_small/codec';
 const F16 = 'mrt2_small/codec_f16';
 
-async function buildCodec(t: TestContext, bundleName: string, opts: {int16?: boolean} = {}) {
+async function buildCodec(t: TestContext, bundleName: string, opts: {int16?: boolean; precision?: CodecWeightPrecision} = {}) {
   const mb = await loadModelBundle(bundleName);
   const t0 = performance.now();
-  const weights = await uploadCodecWeights(t.gpu, mb);
+  const weights = await uploadCodecWeights(t.gpu, mb, {precision: opts.precision});
   t.defer(() => weights.destroy());
   const t1 = performance.now();
   const meta = mb.meta as unknown as CodecMeta;
@@ -176,6 +176,26 @@ test('codec f16 codec_short: SNR vs f32 golden; reset() reproduces the stream bi
   assert(diff.mismatches === 0, `reset: ${diff.mismatches} samples differ (max abs ${diff.maxAbs})`);
 }, {timeout: 600_000});
 
+test.slow('codec f32 bundle with opt-in f16 weights (f16-early, f16): SNR vs f32 golden, frames 1-5', async (t) => {
+  const b = await loadTestBundle('codec_short');
+  const toks = (await b.readTensors(['tokens'])).get('tokens')!;
+  const ref = await b.readF32('audio');
+  const lines: string[] = [];
+  for (const precision of ['f16-early', 'f16'] as const) {
+    const {codec, tokens, meta, weights} = await buildCodec(t, F32, {precision});
+    const Q = meta.rvq.num_levels;
+    const spf = meta.samples_per_frame * meta.num_audio_channels;
+    const n = toks.length / Q;
+    const a = await decode(t, codec, tokens, toks, n, Q, spf);
+    const snr = snrDb(a, ref, spf, n * spf);
+    lines.push(`${precision}: weights ${(weights.totalBytes / 1048576).toFixed(1)} MiB, frames 1-${n - 1}: SNR ${snr.toFixed(1)} dB, max abs ${maxAbsDiff(a, ref, spf, n * spf).toExponential(2)}`);
+    assert(snr > 50, `${precision}: SNR ${snr}`);
+    codec.destroy();
+    weights.destroy();
+  }
+  t.log(lines.join('\n'));
+}, {timeout: 1_800_000});
+
 interface LongResult {
   audio: Float32Array;
   int16: Int16Array;
@@ -281,7 +301,7 @@ test.slow('codec profile: per-layer GPU time (timestamp queries) vs MACs', async
   const total = stats.get('(sum of passes)')?.meanMs ?? 0;
   const lines: string[] = [];
   lines.push(`adapter mode ${prof.mode}; ${frames} frames, wall ${(r.ms / frames).toFixed(0)} ms/frame (profiled: one pass per layer)`);
-  lines.push(`${'layer'.padEnd(20)} ${'MMAC'.padStart(8)} ${'%MAC'.padStart(6)} ${'ms'.padStart(9)} ${'%time'.padStart(6)} ${'GMAC/s'.padStart(7)} ${'disp'.padStart(4)} ${'wg'.padStart(6)} ${'splitK'.padStart(6)} tile   minMB  wMB`);
+  lines.push(`${'layer'.padEnd(20)} ${'MMAC'.padStart(8)} ${'%MAC'.padStart(6)} ${'ms'.padStart(9)} ${'%time'.padStart(6)} ${'GMAC/s'.padStart(7)} ${'disp'.padStart(4)} ${'wg'.padStart(6)} ${'thr'.padStart(4)} ${'splitK'.padStart(6)}  ${'minMB'.padStart(6)} ${'wMB'.padStart(6)}  tile`);
   let macs = 0;
   let bytes = 0;
   let wbytes = 0;
@@ -291,7 +311,10 @@ test.slow('codec profile: per-layer GPU time (timestamp queries) vs MACs', async
     macs += l.macs;
     bytes += l.minBytes;
     wbytes += l.weightBytes;
-    lines.push(`${l.name.padEnd(20)} ${(l.macs / 1e6).toFixed(1).padStart(8)} ${((100 * l.macs) / meta.total_macs_per_step).toFixed(1).padStart(6)} ${ms.toFixed(1).padStart(9)} ${((100 * ms) / total).toFixed(1).padStart(6)} ${(l.macs / 1e6 / ms).toFixed(2).padStart(7)} ${String(l.dispatches).padStart(4)} ${String(l.workgroups).padStart(6)} ${String(l.splitK ?? '').padStart(6)} ${(l.tile ?? '').padEnd(6)} ${(l.minBytes / 1e6).toFixed(2).padStart(6)} ${(l.weightBytes / 1e6).toFixed(2).padStart(6)}`);
+    const tile = l.parts ? l.parts.map((p) => `${p.name}: ${p.stats?.mode} ${p.tile}`).join('; ') : l.stats ? `${l.stats.mode} ${l.tile}` : '';
+    const thr = l.stats?.threadsPerWorkgroup ?? '';
+    const sk = l.parts ? l.parts.map((p) => p.splitK).join('/') : (l.splitK ?? '');
+    lines.push(`${l.name.padEnd(20)} ${(l.macs / 1e6).toFixed(1).padStart(8)} ${((100 * l.macs) / meta.total_macs_per_step).toFixed(1).padStart(6)} ${ms.toFixed(1).padStart(9)} ${((100 * ms) / total).toFixed(1).padStart(6)} ${(l.macs / 1e6 / ms).toFixed(2).padStart(7)} ${String(l.dispatches).padStart(4)} ${String(l.workgroups).padStart(6)} ${String(thr).padStart(4)} ${String(sk).padStart(6)}  ${(l.minBytes / 1e6).toFixed(2).padStart(6)} ${(l.weightBytes / 1e6).toFixed(2).padStart(6)}  ${tile}`);
   }
   lines.push(`total: ${(macs / 1e6).toFixed(1)} MMAC (meta.total_macs_per_step ${(meta.total_macs_per_step / 1e6).toFixed(1)}), sum of passes ${total.toFixed(0)} ms, min bytes touched ${(bytes / 1e6).toFixed(1)} MB/frame (weights ${(wbytes / 1e6).toFixed(1)} MB, activations/state ${((bytes - wbytes) / 1e6).toFixed(1)} MB)`);
   const ops = codec.plan.ops();

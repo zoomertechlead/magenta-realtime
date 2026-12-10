@@ -102,6 +102,34 @@ test('depthformer: depthformer_short teacher-forced, 6 frames: encoder, temporal
   t.log(`frame wall ms (SwiftShader): ${ms.map((x) => x.toFixed(0)).join(' ')}`);
 }, {timeout: 600_000});
 
+test('depthformer: q8 bundle, 3 frames teacher-forced match the NumPy q8 reference (float32 tolerances)', async (t) => {
+  const tb = await loadTestBundle('depthformer_q8');
+  const df = await getDepthformer(t, 'q8');
+  resetEngine(df);
+  const m = await tb.readTensors(['cond', 'forced', 'enc', 'temporal_out', 'logits']);
+  const cond = m.get('cond') as Int32Array;
+  const forced = m.get('forced') as Int32Array;
+  const nc = tb.info('cond').shape[1];
+  const NL = df.meta.target.num_levels;
+  const CB = df.meta.target.codebook_size;
+  const lines: string[] = [];
+  await runFrames(t, df, 3, (f) => {
+    df.setConditioning(cond.subarray(f * nc, (f + 1) * nc));
+    df.setForced(forced.subarray(f * NL, (f + 1) * NL));
+  }, (f, out) => {
+    const ge = (m.get('enc') as Float32Array).subarray(f * 256, (f + 1) * 256);
+    const gt = (m.get('temporal_out') as Float32Array).subarray(f * 1024, (f + 1) * 1024);
+    const gl = (m.get('logits') as Float32Array).subarray(f * NL * CB, (f + 1) * NL * CB);
+    lines.push(`frame ${f}: enc ${maxAbsDiff(out.enc, ge).toExponential(2)}  temporal_out ${maxAbsDiff(out.temporalOut, gt).toExponential(2)}  logits ${maxAbsDiff(out.logits, gl).toExponential(2)}`);
+    expectClose(out.enc, ge, {atol: TOL.enc, rtol: 1e-5, label: `frame ${f} enc`});
+    expectClose(out.temporalOut, gt, {atol: TOL.temporal, rtol: 1e-5, label: `frame ${f} temporal_out`});
+    expectClose(out.logits, gl, {atol: TOL.logits, rtol: 1e-5, label: `frame ${f} logits`, shape: [NL, CB]});
+    expectEqual(out.tokens, forced.subarray(f * NL, (f + 1) * NL), `frame ${f} tokens (forced)`);
+  });
+  t.log(lines.join('\n'));
+  t.log(`q8 stats: ${JSON.stringify(df.stats)}`);
+}, {timeout: 900_000});
+
 /** Counts GPU object creation and queue writes while `fn` runs. */
 async function countGpuCalls<T>(device: GPUDevice, fn: () => Promise<T>) {
   const counts = {createBuffer: 0, createBindGroup: 0, createComputePipeline: 0, createShaderModule: 0, beginComputePass: 0, submit: 0, writeBufferBytes: 0};

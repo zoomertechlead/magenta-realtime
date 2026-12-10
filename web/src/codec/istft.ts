@@ -39,16 +39,38 @@ import {grid1d, type Dispatch} from '../gpu/plan.js';
 import {buildDispatch, check, checkDtype, checkNoAlias, wgslLoader, type Counter} from '../kernels/common.js';
 
 const SynthParams = new ParamStruct('Params', {
-  k: 'u32',
-  n: 'u32',
-  frames_per_step: 'u32',
-  lookahead: 'u32',
   x_off: 'u32',
   b_off: 'u32',
   y_off: 'u32',
   ctr: 'u32',
 });
 
+/**
+ * iSTFT synthesis matmul. Workgroups of 64 output columns x 4 bin slices
+ * (256 threads), one per (column block, group): every thread accumulates
+ * the T frames of its group for one column over a quarter of the bins, the
+ * slices are summed in workgroup memory. The spectra are staged in chunks of
+ * 64 bins; Re and Im are accumulated separately (E, O) and added at the end.
+ *
+ * `compensated` (default): every sum is a compensated dot product (Ogita,
+ * Rump & Oishi "Dot2": Dekker's TwoProduct + TwoSum, error terms carried in
+ * a second f32), about as accurate as f64 accumulation. The
+ * synthesis is ill-conditioned (codec_short frame 1: sum |terms| ~ 600x the
+ * largest output; large low-frequency bins cancel), so plain f32
+ * accumulation costs up to ~3e-5 relative error here, the largest error in
+ * the decoder; compensated it is ~3e-8. ~20 flops per MAC on ~0.2% of the
+ * codec's MACs (+~3% of the codec's flops). Needs IEEE f32 add/mul without
+ * reassociation (WGSL semantics); value-changing fast-math would at worst
+ * drop the correction terms (back to plain f32 accuracy).
+ *
+ * `symmetric`: the basis of a real inverse DFT with a symmetric window
+ * (codec bundles: periodic Hann, fft_length = frame_length) satisfies
+ * basis[k, 0, L-n] = basis[k, 0, n] and basis[k, 1, L-n] = -basis[k, 1, n],
+ * so only columns 0..L/2 are computed (and read):
+ * frame[n] = E[n] + O[n], frame[L-n] = E[n] - O[n] for 0 < n < L/2.
+ * Half the MACs and basis bytes; exact up to round-off for such a basis
+ * (the stored f32 basis is symmetric to ~1e-18 absolute).
+ */
 export async function istftSynthesis(
   gpu: Gpu,
   a: {
@@ -63,28 +85,38 @@ export async function istftSynthesis(
     framesPerStep: number;
     lookahead: number;
     counter: Counter;
+    /** Use the basis symmetry (see above); the basis must have it. */
+    symmetric?: boolean;
+    /** Compensated (Dot2) accumulation, default true (see above). */
+    compensated?: boolean;
   },
 ): Promise<Dispatch> {
   const op = `istftSynthesis(${a.label ?? ''})`;
   const [bins, two, L] = a.basis.shape;
   check(two === 2, op, 'basis must be [bins, 2, L]');
-  const V = a.groups * a.framesPerStep;
-  check(V >= 1 && V <= 16, op, 'G*T must be 1..16');
-  const K = 2 * bins;
+  const G = a.groups;
+  const T = a.framesPerStep;
+  check(T >= 1 && T <= 8, op, 'frames per step must be 1..8');
+  const sym = !!a.symmetric;
+  const comp = a.compensated !== false;
+  check(!sym || L % 2 === 0, op, 'symmetric needs an even frame length');
   checkDtype(a.spec, ['f32'], op, 'spec');
   checkDtype(a.frames, ['f32'], op, 'frames');
   checkDtype(a.basis, ['f32', 'f16'], op, 'basis');
-  check(numel(a.spec.shape) === V * K, op, `spec must have ${V * K} elements`);
-  check(numel(a.frames.shape) === V * L, op, `frames must have ${V * L} elements`);
+  check(numel(a.spec.shape) === G * T * 2 * bins, op, `spec must have ${G * T * 2 * bins} elements`);
+  check(numel(a.frames.shape) === G * T * L, op, `frames must have ${G * T * L} elements`);
   checkNoAlias(op, [a.frames], [a.spec, a.basis]);
   const xb = bindView(gpu, a.spec);
   const bb = bindView(gpu, a.basis);
   const yb = bindView(gpu, a.frames);
   const cb = bindView(gpu, a.counter.state);
   const params = SynthParams.createBuffer(gpu, {
-    k: K, n: L, frames_per_step: a.framesPerStep, lookahead: a.lookahead,
     x_off: xb.elemOffset, b_off: bb.elemOffset, y_off: yb.elemOffset, ctr: cb.elemOffset + a.counter.index,
   });
+  const COLS = sym ? L / 2 + 1 : L;
+  const NC = 64;
+  // bin slices; 2 when compensated with T > 4 (vec2 partials, 16 KiB limit)
+  const NS = comp && T > 4 ? 2 : 4;
   const KCH = 64;
   const code = `${SynthParams.wgsl}
 @group(0) @binding(0) var<uniform> p: Params;
@@ -92,36 +124,112 @@ export async function istftSynthesis(
 ${wgslLoader('B', 2, a.basis.dtype as 'f32', 1)}
 @group(0) @binding(3) var<storage, read> Ctr: array<u32>;
 @group(0) @binding(4) var<storage, read_write> Y: array<f32>;
-const V: u32 = ${V}u;
+const T: u32 = ${T}u;
+const K: u32 = ${bins}u;
+const L: u32 = ${L}u;
+const COLS: u32 = ${COLS}u;
+const NC: u32 = ${NC}u;
+const NS: u32 = ${NS}u;
 const KCH: u32 = ${KCH}u;
-var<workgroup> xs: array<f32, ${V * KCH}>;
-@compute @workgroup_size(64)
+const LOOKAHEAD: u32 = ${a.lookahead}u;
+var<workgroup> xs: array<${comp ? 'vec4<f32>' : 'vec2<f32>'}, ${T * KCH}>;
+var<workgroup> red: array<${comp ? 'vec2<f32>' : 'f32'}, ${(NS - 1) * NC * 2 * T}>;
+${comp ? `// Error-free transformations (Dot2): s + e == a + b exactly.
+fn two_sum(a: f32, b: f32) -> vec2<f32> {
+  let s = a + b;
+  let bb = s - a;
+  return vec2<f32>(s, (a - (s - bb)) + (b - bb));
+}
+// Veltkamp split: a == hi + lo exactly, hi and lo with <= 12 significant bits
+fn split(a: f32) -> vec2<f32> {
+  let c = 4097.0 * a;
+  let hi = c - (c - a);
+  return vec2<f32>(hi, a - hi);
+}
+// acc (sum, correction) += x * b, with x = xs.x + xs.y and b = bs.x + bs.y
+// split: Dekker's TwoProduct, exact without a fused fma (WGSL's fma is not
+// fused everywhere, e.g. SwiftShader) and unaffected by fma contraction
+// (all partial products are exact).
+fn dot2(acc: vec2<f32>, xs: vec2<f32>, bs: vec2<f32>) -> vec2<f32> {
+  let x = xs.x + xs.y;
+  let b = bs.x + bs.y;
+  let pr = x * b;
+  let pe = xs.y * bs.y - (((pr - xs.x * bs.x) - xs.y * bs.x) - xs.x * bs.y);
+  let t = two_sum(acc.x, pr);
+  return vec2<f32>(t.x, acc.y + (t.y + pe));
+}
+fn add2(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+  let t = two_sum(a.x, b.x);
+  return vec2<f32>(t.x, t.y + (a.y + b.y));
+}
+fn fin(a: vec2<f32>) -> f32 { return a.x + a.y; }` : `fn add2(a: f32, b: f32) -> f32 { return a + b; }
+fn fin(a: f32) -> f32 { return a; }`}
+alias A = ${comp ? 'vec2<f32>' : 'f32'};
+@compute @workgroup_size(${NC * NS})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let n = wid.x * 64u + lid;
-  var acc: array<f32, ${V}>;
-  for (var k0 = 0u; k0 < p.k; k0 += KCH) {
-    for (var e = lid; e < V * KCH; e += 64u) {
-      let v = e / KCH;
-      let k = k0 + e % KCH;
-      xs[e] = select(0.0, X[p.x_off + v * p.k + k], k < p.k);
+  let c = lid % NC;
+  let sl = lid / NC;
+  let n = wid.x * NC + c;
+  let g = wid.y;
+  let nn = min(n, COLS - 1u);
+  var e: array<A, ${T}>;
+  var o: array<A, ${T}>;
+  for (var v = 0u; v < T; v++) { e[v] = A(0.0); o[v] = A(0.0); }
+  for (var k0 = 0u; k0 < K; k0 += KCH) {
+    for (var i = lid; i < T * KCH; i += NC * NS) {
+      let v = i / KCH;
+      let k = k0 + i % KCH;
+      let xi = p.x_off + ((g * T + v) * K + min(k, K - 1u)) * 2u;
+      let xv = select(vec2<f32>(0.0), vec2<f32>(X[xi], X[xi + 1u]), k < K);
+      xs[i] = ${comp ? 'vec4<f32>(split(xv.x), split(xv.y))' : 'xv'};
     }
     workgroupBarrier();
-    if (n < p.n) {
-      let kn = min(KCH, p.k - k0);
-      for (var k = 0u; k < kn; k++) {
-        let b = ld_B(p.b_off + (k0 + k) * p.n + n);
-        for (var v = 0u; v < V; v++) { acc[v] = fma(xs[v * KCH + k], b, acc[v]); }
+${comp ? `    for (var j = sl; j < KCH; j += NS) {
+      let k = min(k0 + j, K - 1u);
+      let b0 = split(ld_B(p.b_off + (k * 2u) * L + nn));
+      let b1 = split(ld_B(p.b_off + (k * 2u + 1u) * L + nn));
+      for (var v = 0u; v < T; v++) {
+        let x = xs[v * KCH + j];
+        e[v] = dot2(e[v], x.xy, b0);
+        o[v] = dot2(o[v], x.zw, b1);
+      }
+    }` : `    var pe: array<f32, ${T}>;
+    var po: array<f32, ${T}>;
+    for (var v = 0u; v < T; v++) { pe[v] = 0.0; po[v] = 0.0; }
+    for (var j = sl; j < KCH; j += NS) {
+      let k = min(k0 + j, K - 1u);
+      let b0 = ld_B(p.b_off + (k * 2u) * L + nn);
+      let b1 = ld_B(p.b_off + (k * 2u + 1u) * L + nn);
+      for (var v = 0u; v < T; v++) {
+        let x = xs[v * KCH + j];
+        pe[v] = fma(x.x, b0, pe[v]);
+        po[v] = fma(x.y, b1, po[v]);
       }
     }
+    for (var v = 0u; v < T; v++) { e[v] += pe[v]; o[v] += po[v]; }`}
     workgroupBarrier();
   }
-  if (n >= p.n) { return; }
+  if (sl > 0u) {
+    for (var v = 0u; v < T; v++) {
+      red[((sl - 1u) * NC + c) * 2u * T + v] = e[v];
+      red[((sl - 1u) * NC + c) * 2u * T + T + v] = o[v];
+    }
+  }
+  workgroupBarrier();
+  if (sl > 0u || n >= COLS) { return; }
+  for (var r = 0u; r < NS - 1u; r++) {
+    for (var v = 0u; v < T; v++) {
+      e[v] = add2(e[v], red[(r * NC + c) * 2u * T + v]);
+      o[v] = add2(o[v], red[(r * NC + c) * 2u * T + T + v]);
+    }
+  }
   let s = Ctr[p.ctr];
-  for (var v = 0u; v < V; v++) {
-    let t = v % p.frames_per_step;
-    // Stream frame index s*T + t < lookahead (s < lookahead avoids overflow).
-    let masked = s < p.lookahead && s * p.frames_per_step + t < p.lookahead;
-    Y[p.y_off + v * p.n + n] = select(acc[v], 0.0, masked);
+  for (var v = 0u; v < T; v++) {
+    // Stream frame index s*T + v < lookahead (s < lookahead avoids overflow).
+    let masked = s < LOOKAHEAD && s * T + v < LOOKAHEAD;
+    let yo = p.y_off + (g * T + v) * L;
+    Y[yo + n] = select(fin(add2(e[v], o[v])), 0.0, masked);
+${sym ? `    if (n > 0u && n < L / 2u) { Y[yo + L - n] = select(fin(add2(e[v], -o[v])), 0.0, masked); }` : ''}
   }
 }
 `;
@@ -130,8 +238,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     code,
     bindings: ['uniform', 'read', 'read', 'read', 'rw'],
     resources: [params, xb.resource, bb.resource, cb.resource, yb.resource],
-    workgroups: [Math.ceil(L / 64), 1, 1],
+    workgroups: [Math.ceil(COLS / NC), G, 1],
   });
+}
+
+/** MACs `istftSynthesis` executes per step. */
+export function istftSynthesisMacs(groups: number, framesPerStep: number, bins: number, frameLength: number, symmetric: boolean): number {
+  return groups * framesPerStep * 2 * bins * (symmetric ? frameLength / 2 + 1 : frameLength);
 }
 
 const OlaParams = new ParamStruct('Params', {

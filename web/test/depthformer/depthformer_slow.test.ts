@@ -21,6 +21,11 @@
  *    41-frame horizon, conditioning changes at frames 24 and 44);
  *  - free-running hash-sampled and greedy runs vs the golden token sequences;
  *  - the f16 bundle through the same code, drift vs the f32 golden;
+ *  - the q8 bundle vs its own NumPy reference (testdata/depthformer_q8, made
+ *    by tools/depthformer_quality.py) at float32 tolerances, teacher-forced
+ *    and free-running, plus its logged quality cost vs the f32 golden;
+ *  - the reference (phase-2) pipeline and the non-default tunings of the
+ *    fused one on depthformer_short;
  *  - the per-frame profile.
  */
 
@@ -28,13 +33,20 @@ import {GpuProfiler} from '../../src/gpu/timing.js';
 import {StepRunner} from '../../src/gpu/runner.js';
 import {regionOf} from '../../src/gpu/readback.js';
 import {assert, expectClose, expectEqual, loadTestBundle, sampleRef, test, type TestContext} from '../../src/testing/index.js';
+import {calibrateDepthformer, formatDepthformerCalibration} from '../../src/depthformer/calibrate.js';
+import type {DepthformerOptions} from '../../src/depthformer/depthformer.js';
 import {TOL, argmaxAgreement, getDepthformer, maxAbsDiff, resetEngine, runFrames, type WeightsKind} from './common.js';
 
 const FRAMES = 64;
 
-async function teacherForcedLong(t: TestContext, kind: WeightsKind, frames: number) {
-  const tb = await loadTestBundle('depthformer_long');
-  const df = await getDepthformer(t, kind);
+/**
+ * Teacher-forced run against `data`'s golden values. Exact (float32
+ * tolerance) checks when the golden values were computed from the same bundle
+ * (`exact`); otherwise drift is only measured.
+ */
+async function teacherForcedLong(t: TestContext, kind: WeightsKind, frames: number, data = 'depthformer_long', exact = kind === 'f32', opts: DepthformerOptions = {}) {
+  const tb = await loadTestBundle(data);
+  const df = await getDepthformer(t, kind, opts);
   resetEngine(df);
   const m = await tb.readTensors(['cond', 'forced', 'enc', 'temporal_out', 'logits']);
   const cond = m.get('cond') as Int32Array;
@@ -55,7 +67,7 @@ async function teacherForcedLong(t: TestContext, kind: WeightsKind, frames: numb
     const gt = tout.subarray(f * 1024, (f + 1) * 1024);
     const gl = logits.subarray(f * NL * CB, (f + 1) * NL * CB);
     per.push({f, enc: maxAbsDiff(out.enc, ge), tmp: maxAbsDiff(out.temporalOut, gt), lg: maxAbsDiff(out.logits, gl), agree: argmaxAgreement(out.logits, gl, NL, CB)});
-    if (kind === 'f32') {
+    if (exact) {
       expectClose(out.enc, ge, {atol: TOL.enc, rtol: 1e-5, label: `frame ${f} enc`});
       expectClose(out.temporalOut, gt, {atol: TOL.temporal, rtol: 1e-5, label: `frame ${f} temporal_out`});
       expectClose(out.logits, gl, {atol: TOL.logits, rtol: 1e-5, label: `frame ${f} logits`, shape: [NL, CB]});
@@ -86,16 +98,16 @@ test.slow('depthformer slow: f16 weights, depthformer_long teacher-forced 64 fra
   assert(lg < 0.1, `f16 logit drift ${lg} too large`);
 }, {timeout: 1_800_000});
 
-async function freeRun(t: TestContext, greedy: boolean) {
-  const sb = await loadTestBundle('depthformer_sampled');
+async function freeRun(t: TestContext, greedy: boolean, kind: WeightsKind = 'f32', data = 'depthformer_sampled') {
+  const sb = await loadTestBundle(data);
   const meta = sb.meta as {seed: number; temperature: number; top_k: number};
   const tokName = greedy ? 'greedy_tokens' : 'tokens';
-  const lgName = greedy ? 'greedy_logits' : 'logits';
+  const lgName = greedy ? 'greedy_logits' : data === 'depthformer_q8' ? 'logits_sampled' : 'logits';
   const m = await sb.readTensors(['cond', tokName, lgName]);
   const cond = m.get('cond') as Int32Array;
   const golden = m.get(tokName) as Int32Array;
   const glog = m.get(lgName) as Float32Array;
-  const df = await getDepthformer(t, 'f32');
+  const df = await getDepthformer(t, kind);
   const NL = df.meta.target.num_levels;
   const CB = df.meta.target.codebook_size;
   const nc = df.meta.conditioning.num_tokens;
@@ -127,7 +139,7 @@ async function freeRun(t: TestContext, greedy: boolean) {
     }
     matched++;
   });
-  t.log(`${greedy ? 'greedy' : 'hash-sampled'} free run: ${matched}/${FRAMES} frames token-identical to golden; max |logit diff| over matched frames ${worstLogits.toExponential(2)}`);
+  t.log(`${kind} ${greedy ? 'greedy' : 'hash-sampled'} free run: ${matched}/${FRAMES} frames token-identical to golden; max |logit diff| over matched frames ${worstLogits.toExponential(2)}`);
   if (diverged) t.log(`first difference: ${diverged}`);
   assert(!diverged, `free run diverged: ${diverged}`);
 }
@@ -138,6 +150,62 @@ test.slow('depthformer slow: free-running hash-sampled run (T 1.3, top_k 40, see
 
 test.slow('depthformer slow: free-running greedy run reproduces golden tokens, 64 frames', async (t) => {
   await freeRun(t, true);
+}, {timeout: 1_800_000});
+
+test.slow('depthformer slow: q8 weights, 64 frames teacher-forced match the NumPy q8 reference; quality vs f32 golden', async (t) => {
+  await teacherForcedLong(t, 'q8', FRAMES, 'depthformer_q8', true);
+  // Quality cost of 8-bit weights, GPU logits vs the f32 golden (NumPy: max
+  // 0.85, 97.0% argmax agreement, see testdata/depthformer_q8 meta.quality).
+  const per = await teacherForcedLong(t, 'q8', FRAMES, 'depthformer_long', false);
+  const lg = Math.max(...per.map((r) => r.lg));
+  const agree = per.reduce((a, b) => a + b.agree, 0) / (FRAMES * 12);
+  assert(lg < 1.5 && agree > 0.94, `q8 drift vs f32 golden: max ${lg}, argmax agreement ${agree}`);
+}, {timeout: 3_600_000});
+
+test.slow('depthformer slow: q8 free-running hash-sampled and greedy runs reproduce the NumPy q8 tokens, 64 frames', async (t) => {
+  await freeRun(t, false, 'q8', 'depthformer_q8');
+  await freeRun(t, true, 'q8', 'depthformer_q8');
+}, {timeout: 3_600_000});
+
+const VARIANTS: Array<[string, DepthformerOptions]> = [
+  ['reference pipeline', {pipeline: 'reference'}],
+  ['fused, fuseNorms off, adaptedTable off, skipUnchangedConditioning off', {tuning: {version: 1, matvec: {}, fuseNorms: false, adaptedTable: false, skipUnchangedConditioning: false}}],
+  ['fused, extreme matvec launch shapes', {tuning: {version: 1, matvec: {
+    '3072x1024:f32:norm': {tpr: 1, wg: 64}, '1024x4096:f32:x': {tpr: 64, wg: 64}, '2304x768:f32:norm': {tpr: 4, wg: 128},
+    '1024x768:f32:res': {tpr: 2, wg: 256}, '3072x768:f32:res': {tpr: 8, wg: 64}, '2048x256:f32:x': {tpr: 1, wg: 128}, '768x3072:f32:x': {tpr: 16, wg: 128},
+  }, fuseNorms: true, adaptedTable: true, skipUnchangedConditioning: true}}],
+];
+
+for (const [name, opts] of VARIANTS) {
+  test.slow(`depthformer slow: ${name}, depthformer_short teacher-forced 6 frames match golden`, async (t) => {
+    await teacherForcedLong(t, 'f32', 6, 'depthformer_short', true, opts);
+    const df = await getDepthformer(t, 'f32', opts);
+    for (const [k, v] of Object.entries(opts.tuning?.matvec ?? {})) {
+      const used = df.stats.matvecShapes?.[k]?.tune;
+      assert(used?.tpr === v.tpr && used?.wg === v.wg, `tuning key ${k} not applied (${JSON.stringify(used)})`);
+    }
+    t.log(`stats: ${JSON.stringify(df.stats)}`);
+  }, {timeout: 1_800_000});
+}
+
+test.slow('depthformer slow: calibrateDepthformer (2 keys, 3 candidates, no variants) returns a JSON tuning that loads and matches golden', async (t) => {
+  const df = await getDepthformer(t, 'f32');
+  const shapes = Object.entries(df.stats.matvecShapes!).sort((a, b) => a[1].weightBytesPerFrame - b[1].weightBytesPerFrame);
+  const keys = shapes.slice(0, 2).map(([k]) => k);
+  const r = await calibrateDepthformer(t.gpu, df, {
+    keys,
+    variants: false,
+    samples: 1,
+    minMs: 0,
+    minGain: -1, // keep the fastest even if slower than the default: exercises a non-default tuning
+    candidates: () => [{tpr: 4, wg: 64}, {tpr: 16, wg: 128}, {tpr: 64, wg: 256}],
+    onProgress: (m) => t.log(m),
+  });
+  t.log(formatDepthformerCalibration(r));
+  const json = JSON.stringify(r.tuning);
+  for (const k of keys) assert(r.matvec.some((m) => m.key === k && m.best.ms !== undefined), `key ${k} timed`);
+  for (const m of r.matvec) for (const c of m.candidates) assert(!c.error, `${m.key} ${JSON.stringify(c)}`);
+  await teacherForcedLong(t, 'f32', 2, 'depthformer_short', true, {tuning: JSON.parse(json)});
 }, {timeout: 1_800_000});
 
 test.slow('depthformer slow: per-frame profile (SwiftShader timings are software-adapter numbers)', async (t) => {

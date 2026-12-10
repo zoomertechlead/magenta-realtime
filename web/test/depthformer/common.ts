@@ -21,14 +21,20 @@
  * submit and one readback per frame.
  */
 
-import {Depthformer} from '../../src/depthformer/depthformer.js';
+import {Depthformer, type DepthformerOptions} from '../../src/depthformer/depthformer.js';
 import type {Tensor} from '../../src/gpu/buffers.js';
 import {regionOf} from '../../src/gpu/readback.js';
 import {StepRunner} from '../../src/gpu/runner.js';
 import type {Plan} from '../../src/gpu/plan.js';
 import {loadModelBundle, type TestContext} from '../../src/testing/index.js';
 
-export type WeightsKind = 'f32' | 'f16';
+export type WeightsKind = 'f32' | 'f16' | 'q8';
+
+const BUNDLES: Record<WeightsKind, string> = {
+  f32: 'mrt2_small/depthformer',
+  f16: 'mrt2_small/depthformer_f16',
+  q8: 'mrt2_small/depthformer_q8',
+};
 
 /**
  * f32 tolerances (max abs): float32 round-off. For scale, golden vs float32
@@ -37,19 +43,31 @@ export type WeightsKind = 'f32' | 'f16';
 export const TOL = {enc: 2e-5, temporal: 5e-4, logits: 3e-4};
 
 const engines = new Map<string, {device: GPUDevice; df: Promise<Depthformer>}>();
+/** Engines kept alive at once (each holds 0.3-1 GB of SwiftShader memory). */
+const MAX_ENGINES = 2;
 
-/** The engine for `kind` on the test device (trace plan included). Reset it before use. */
-export async function getDepthformer(t: TestContext, kind: WeightsKind): Promise<Depthformer> {
-  const hit = engines.get(kind);
+/**
+ * The engine for `kind` on the test device (trace plan included), built with
+ * `opts` (pipeline / tuning variants are cached separately). Reset it before
+ * use.
+ */
+export async function getDepthformer(t: TestContext, kind: WeightsKind, opts: DepthformerOptions = {}): Promise<Depthformer> {
+  const key = `${kind} ${JSON.stringify(opts)}`;
+  const hit = engines.get(key);
   if (hit && hit.device === t.gpu.device) return hit.df;
-  if (hit) engines.delete(kind);
-  const bundle = await loadModelBundle(kind === 'f32' ? 'mrt2_small/depthformer' : 'mrt2_small/depthformer_f16');
+  if (hit) engines.delete(key);
+  while (engines.size >= MAX_ENGINES) {
+    const [k, old] = engines.entries().next().value!;
+    engines.delete(k);
+    old.df.then((e) => e.destroy(), () => {});
+  }
+  const bundle = await loadModelBundle(BUNDLES[kind]);
   const t0 = performance.now();
-  const df = Depthformer.fromBundle(t.gpu, bundle, {trace: true});
-  engines.set(kind, {device: t.gpu.device, df});
-  df.catch(() => engines.delete(kind));
+  const df = Depthformer.fromBundle(t.gpu, bundle, {trace: true, ...opts});
+  engines.set(key, {device: t.gpu.device, df});
+  df.catch(() => engines.delete(key));
   const e = await df;
-  t.log(`${kind} engine built in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+  t.log(`${key} engine built in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
   return e;
 }
 

@@ -20,3 +20,4 @@ export * from './codec.js';
 export * from './conv.js';
 export * from './istft.js';
 export * from './debug.js';
+export * from './calibrate.js';

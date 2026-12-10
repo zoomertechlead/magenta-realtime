@@ -10,6 +10,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node scripts/test.mjs",
     "bench": "node scripts/bench.mjs",
+    "bench:model": "node scripts/bench_model.mjs",
+    "demo:check": "node scripts/demo_check.mjs",
     "dev": "node scripts/dev.mjs"
   },
   "devDependencies": {

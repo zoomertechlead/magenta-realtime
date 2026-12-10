@@ -15,9 +15,11 @@
  */
 
 /**
- * Public entry point of the Magenta RT WebGPU runtime.
+ * Public entry point of the Magenta RT WebGPU runtime (dist/mrt-web.js).
  *
- *   import {createGpu, Plan, StepRunner, openBundle, matvec, ...} from '../index.js';
+ *   import {createGpu, MagentaEngine} from '../index.js';       // the model
+ *   import {EngineClient, AudioPlayer} from '../index.js';      // worker + playback
+ *   import {Depthformer, Codec, Plan, StepRunner, matvec, ...}  // building blocks
  */
 
 export * from './gpu/device.js';
@@ -31,3 +33,6 @@ export * from './gpu/timing.js';
 export * from './bundle/bundle.js';
 export * from './bundle/f16.js';
 export * from './kernels/index.js';
+export * from './depthformer/index.js';
+export * from './codec/index.js';
+export * from './engine/index.js';
