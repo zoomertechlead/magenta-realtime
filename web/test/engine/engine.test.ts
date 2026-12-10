@@ -23,51 +23,17 @@
  * one submit per frame and no GPU object creation per frame.
  *
  *   default suite: e2e_short_f16 (5 frames + reset + 2 frames), e2e_short_f32
- *                  (5 frames); ~10-15 s per frame on SwiftShader
- *   --slow:        e2e_long_{f16,f32} (48 frames: past the 41-frame
+ *                  (5 frames), e2e_short_q8 (5 frames: q8 Depthformer + f16
+ *                  codec against the NumPy q8 reference); ~10-15 s per frame
+ *                  on SwiftShader
+ *   --slow:        e2e_long_{f16,f32,q8} (48 frames: past the 41-frame
  *                  attention horizon, 3 conditioning changes)
  */
 
-import type {Bundle} from '../../src/bundle/bundle.js';
-import {maxAbsDiff, snrDb} from '../../src/codec/debug.js';
-import {MagentaEngine, SAMPLES_PER_FRAME, type EngineFrame, type WeightsVariant} from '../../src/engine/engine.js';
+import {MagentaEngine, type WeightsVariant} from '../../src/engine/engine.js';
 import {assert, expectEqual, loadModelBundle, loadTestBundle, test, type TestContext} from '../../src/testing/index.js';
+import {compare, readGolden, run, schedule, type RunResult} from './e2e.js';
 import {countGpuCalls} from './gpu_calls.js';
-
-/** Audio tolerance: the codec alone reaches ~110 dB on these weights. */
-const MIN_SNR_DB = 90;
-
-interface Golden {
-  n: number;
-  meta: {seed: number; variant: string; changes_at: number[]};
-  style: Int32Array;
-  notes: Int32Array;
-  drums: Int32Array;
-  cfg: Float32Array;
-  temperature: Float32Array;
-  topK: Int32Array;
-  cond: Int32Array;
-  tokens: Int32Array;
-  audio: Float32Array;
-}
-
-async function readGolden(b: Bundle): Promise<Golden> {
-  const names = ['style', 'notes', 'drums', 'cfg', 'temperature', 'top_k', 'cond', 'tokens', 'audio'];
-  const m = await b.readTensors(names);
-  return {
-    n: b.info('tokens').shape[0],
-    meta: b.meta as Golden['meta'],
-    style: m.get('style') as Int32Array,
-    notes: m.get('notes') as Int32Array,
-    drums: m.get('drums') as Int32Array,
-    cfg: m.get('cfg') as Float32Array,
-    temperature: m.get('temperature') as Float32Array,
-    topK: m.get('top_k') as Int32Array,
-    cond: m.get('cond') as Int32Array,
-    tokens: m.get('tokens') as Int32Array,
-    audio: m.get('audio') as Float32Array,
-  };
-}
 
 async function loadEngine(t: TestContext, variant: WeightsVariant, inFlight = 2): Promise<MagentaEngine> {
   // Skip (not fail) if the bundles were not exported.
@@ -81,68 +47,6 @@ async function loadEngine(t: TestContext, variant: WeightsVariant, inFlight = 2)
     `${e.info.dispatchesPerFrame} dispatches/frame (depthformer ${e.info.depthformerDispatches}, codec ${e.info.codecDispatches}), ` +
     `${e.info.segments} segments, readback ${e.info.readbackBytesPerFrame} B/frame`);
   return e;
-}
-
-/** Drives the engine's controls from the golden schedule, frame-accurately. */
-function schedule(e: MagentaEngine, g: Golden): void {
-  e.onBeforeSubmit = (f) => {
-    if (f >= g.n) return; // frames submitted ahead past the end: keep the last settings
-    e.setStyle(g.style.subarray(f * 12, (f + 1) * 12));
-    const notes = g.notes.subarray(f * 128, (f + 1) * 128);
-    e.setNotes(notes.every((v) => v === -1) ? null : notes);
-    e.setDrums(g.drums[f]);
-    e.setCfg({musiccoca: g.cfg[3 * f], notes: g.cfg[3 * f + 1], drums: g.cfg[3 * f + 2]});
-    e.setSampling({temperature: g.temperature[f], topK: g.topK[f], seed: g.meta.seed});
-  };
-}
-
-interface RunResult {
-  frames: EngineFrame[];
-  conds: Int32Array[];
-}
-
-async function run(e: MagentaEngine, n: number): Promise<RunResult> {
-  const frames: EngineFrame[] = [];
-  const conds: Int32Array[] = [];
-  const hook = e.onBeforeSubmit;
-  e.onBeforeSubmit = (f) => {
-    hook?.(f);
-    // Snapshot after the controls are applied (setConditioning runs right after the hook).
-    queueMicrotask(() => (conds[f] = Int32Array.from(e.condIds)));
-  };
-  for (let f = 0; f < n; f++) frames.push(await e.nextFrame());
-  e.onBeforeSubmit = hook;
-  return {frames, conds};
-}
-
-/** Compares a run with the golden vectors; returns a report line per check. */
-function compare(r: RunResult, g: Golden, n: number, first = 0): string[] {
-  const lines: string[] = [];
-  const spf = SAMPLES_PER_FRAME * 2;
-  for (let f = 0; f < n; f++) {
-    const fr = r.frames[f];
-    assert(fr.index === f, `frame ${f}: engine index ${fr.index}`);
-    if (r.conds[f]) expectEqual(r.conds[f], g.cond.subarray((first + f) * 144, (first + f + 1) * 144), `frame ${f} conditioning ids`);
-    expectEqual(fr.tokens!, g.tokens.subarray((first + f) * 12, (first + f + 1) * 12), `frame ${f} tokens`);
-  }
-  const got = new Float32Array(n * spf);
-  r.frames.slice(0, n).forEach((fr, f) => got.set(fr.audio, f * spf));
-  const ref = g.audio.subarray(first * spf, (first + n) * spf);
-  if (first === 0) {
-    assert(maxAbsDiff(got, ref, 0, spf) === 0 && r.frames[0].audio.every((x) => x === 0), 'frame 0 must be exact silence');
-  }
-  const s0 = first === 0 ? spf : 0;
-  const snr = snrDb(got, ref, s0, n * spf);
-  const mad = maxAbsDiff(got, ref, s0, n * spf);
-  let peak = 0;
-  for (let i = s0; i < ref.length; i++) peak = Math.max(peak, Math.abs(ref[i]));
-  lines.push(`tokens identical for ${n} frames; audio frames ${first === 0 ? 1 : first}-${first + n - 1}: ` +
-    `SNR ${snr.toFixed(1)} dB, max abs diff ${mad.toExponential(2)} (peak ${peak.toFixed(3)})`);
-  for (let f = first === 0 ? 1 : 0; f < n; f++) {
-    lines.push(`  frame ${first + f}: SNR ${snrDb(got, ref, f * spf, (f + 1) * spf).toFixed(1)} dB, max abs ${maxAbsDiff(got, ref, f * spf, (f + 1) * spf).toExponential(2)}`);
-  }
-  assert(snr >= MIN_SNR_DB, `audio SNR ${snr.toFixed(1)} dB < ${MIN_SNR_DB} dB`);
-  return lines;
 }
 
 function frameMs(r: RunResult): string {
@@ -193,7 +97,31 @@ test('engine e2e f32: 5 frames free-running match golden (cond + sampling change
   }
 }, {timeout: 1_800_000});
 
-for (const variant of ['f16', 'f32'] as const) {
+test('engine e2e q8: 5 frames free-running match the NumPy q8 golden (cond + sampling change at frame 3), one submit/frame', async (t) => {
+  const g = await readGolden(await loadTestBundle('e2e_short_q8'));
+  const e = await loadEngine(t, 'q8');
+  try {
+    assert(e.info.depthformerWeights === 'q8' && e.info.pipeline === 'fused', `q8 engine: ${JSON.stringify(e.info)}`);
+    assert(e.info.codecUrl.endsWith('/codec_f16'), `q8 pairs with the f16 codec, got ${e.info.codecUrl}`);
+    t.log(`weight bytes read per frame: depthformer ${(e.info.depthformerBytesPerFrame / 1e6).toFixed(1)} MB ` +
+      `(${(e.info.depthformerBytesPerFrameCondUnchanged / 1e6).toFixed(1)} MB with unchanged conditioning), codec ${(e.info.codecBytesPerFrame / 1e6).toFixed(1)} MB`);
+    schedule(e, g);
+    const N = g.n;
+    const {result: r, counts} = await countGpuCalls(t.gpu.device, () => run(e, N));
+    t.log(compare(r, g, N).join('\n'));
+    t.log(`latency ms (submit -> mapped, SwiftShader): ${frameMs(r)}; GPU calls: ${JSON.stringify(counts)}`);
+    assert(counts.submit === e.submittedFrames && e.submittedFrames === N + e.pendingFrames, `submits ${counts.submit} for ${e.submittedFrames} frames`);
+    assert(counts.createBuffer === 0 && counts.createBindGroup === 0 && counts.createComputePipeline === 0 && counts.createShaderModule === 0,
+      'GPU objects created while streaming');
+    assert(counts.mapAsync === counts.submit, `one readback map per submit (${counts.mapAsync} maps)`);
+    assert(counts.beginComputePass === counts.submit, `one compute pass per frame (${counts.beginComputePass} passes)`);
+    assert(e.gpuErrors.count === 0, `GPU errors: ${JSON.stringify(e.gpuErrors.first)}`);
+  } finally {
+    await e.destroy();
+  }
+}, {timeout: 1_800_000});
+
+for (const variant of ['f16', 'f32', 'q8'] as const) {
   test.slow(`engine e2e ${variant} long: 48 frames free-running match golden (3 conditioning changes, > attention horizon)`, async (t) => {
     const g = await readGolden(await loadTestBundle(`e2e_long_${variant}`));
     const e = await loadEngine(t, variant);

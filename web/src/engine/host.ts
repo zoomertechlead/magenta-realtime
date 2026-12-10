@@ -22,7 +22,7 @@
  * AudioWorklet (shared ring or MessagePort), never through the UI thread.
  */
 
-import {createGpu, describeGpu, type Gpu} from '../gpu/device.js';
+import {createGpu, describeGpu, type Gpu, type LimitsMode} from '../gpu/device.js';
 import type {CfgScales} from './controls.js';
 import {
   MagentaEngine,
@@ -58,7 +58,7 @@ export const CONTROL_METHODS = [
 export type ControlMethod = (typeof CONTROL_METHODS)[number];
 
 export type HostRequest =
-  | {type: 'load'; opts: Omit<EngineOptions, 'onProgress'>}
+  | {type: 'load'; opts: HostLoadOptions; limits?: LimitsMode}
   | {type: 'call'; method: ControlMethod; args: unknown[]}
   | {type: 'audio'; sab?: SharedArrayBuffer; port?: MessagePort; capacity: number}
   | {type: 'start'; targetLeadFrames?: number}
@@ -66,6 +66,11 @@ export type HostRequest =
   | {type: 'lead'; frames: number}
   | {type: 'profiling'; on: boolean}
   | {type: 'destroy'};
+
+/** EngineOptions that can cross a postMessage (no callbacks). */
+export type HostLoadOptions = Omit<EngineOptions, 'onProgress' | 'onGpuError' | 'codecOptions'> & {
+  codecOptions?: Omit<NonNullable<EngineOptions['codecOptions']>, 'tileFn'>;
+};
 
 export interface HostStatus {
   engine: EngineMetrics;
@@ -83,9 +88,9 @@ export interface HostStatus {
 
 export type HostEvent =
   | {type: 'progress'; p: EngineLoadProgress}
-  | {type: 'ready'; info: EngineInfo; adapter: string; adapterIsFallback: boolean; features: string[]; thread: 'worker' | 'main'}
+  | {type: 'ready'; info: EngineInfo; adapter: string; adapterIsFallback: boolean; features: string[]; thread: 'worker' | 'main'; limits: Record<string, number>}
   | {type: 'status'; s: HostStatus}
-  | {type: 'error'; message: string}
+  | {type: 'error'; message: string; gpu?: boolean}
   | {type: 'stopped'}
   | {type: 'destroyed'};
 
@@ -107,7 +112,7 @@ export class EngineHost {
     try {
       switch (m.type) {
         case 'load':
-          return await this.load(m.opts);
+          return await this.load(m.opts, m.limits);
         case 'call': {
           const e = this.need();
           if (!CONTROL_METHODS.includes(m.method)) throw new Error(`unknown control ${m.method}`);
@@ -150,13 +155,21 @@ export class EngineHost {
     return this.engine;
   }
 
-  private async load(opts: Omit<EngineOptions, 'onProgress'>): Promise<void> {
+  private async load(opts: HostLoadOptions, limits: LimitsMode = 'minimal'): Promise<void> {
     if (this.engine) throw new Error('engine already loaded');
-    this.gpu ??= await createGpu();
+    // Only the limits the engine needs (gpu/device.ts ENGINE_REQUIRED_LIMITS):
+    // what runs here then runs on any WebGPU device that can hold the weights.
+    this.gpu ??= await createGpu({limits});
     const gpu = this.gpu;
     let lastPost = 0;
     this.engine = await MagentaEngine.load(gpu, {
       ...opts,
+      // Loud GPU errors: forwarded to the client (the demo shows a banner);
+      // nextFrame() then rejects, which stops the stream with an error too.
+      onGpuError: (e) => {
+        console.error(`WebGPU ${e.kind}: ${e.message}`);
+        this.post({type: 'error', gpu: true, message: `GPU ${e.kind === 'lost' ? 'device lost' : `${e.kind} error`}: ${e.message}`});
+      },
       onProgress: (p) => {
         const now = performance.now();
         if (now - lastPost > 50 || p.phase === 'ready' || p.loadedBytes === p.totalBytes) {
@@ -172,6 +185,9 @@ export class EngineHost {
       adapterIsFallback: gpu.adapterInfo.isFallback,
       features: [...gpu.device.features].sort(),
       thread: this.thread,
+      limits: Object.fromEntries(
+        Object.keys(gpu.requestedLimits ?? {}).map((k) => [k, (gpu.limits as unknown as Record<string, number>)[k]]),
+      ),
     });
   }
 

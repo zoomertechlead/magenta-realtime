@@ -14,7 +14,7 @@
 
 """End-to-end golden vectors: conditioning -> tokens -> audio.
 
-Usage (after depthformer_export.py and codec_export.py, f32 and f16):
+Usage (after depthformer_export.py [--dtype q8] and codec_export.py):
   python web/tools/e2e_make_testdata.py [--frames_long 48]
 
 Composes the two NumPy golden models exactly as the WebGPU engine composes
@@ -23,13 +23,19 @@ ids with the counter-hash sampler (free running, no teacher forcing), they
 are converted to codec indices and `codec_golden.step` decodes them into
 1920 x 2 samples. Both models carry their streaming state across frames.
 
-Writes, for each weight variant (f32 = the float32 bundles, f16 = the
-float16 bundles; compute is float32 in both, so the f16 vectors are what the
-WebGPU engine must produce from the f16 bundles):
+Writes, for each weight variant (compute is float32 in all of them, so each
+variant's vectors are what the WebGPU engine must produce from its bundles):
 
-  e2e_short_{f32,f16}/   5 frames, conditioning + sampling change at frame 3
-  e2e_long_{f32,f16}/    --frames_long frames (> 41-frame attention horizon),
-                         changes at frames 3, 20 and 36
+  f32  depthformer/     + codec/       the float32 bundles
+  f16  depthformer_f16/ + codec_f16/   the float16 bundles
+  q8   depthformer_q8/  + codec_f16/   8-bit Depthformer matrices (dequantized
+                                       exactly by depthformer_golden.Weights)
+                                       with the float16 codec, the pairing
+                                       MagentaEngine uses for variant 'q8'
+
+  e2e_short_{f32,f16,q8}/  5 frames, conditioning + sampling change at frame 3
+  e2e_long_{f32,f16,q8}/   --frames_long frames (> 41-frame attention horizon),
+                           changes at frames 3, 20 and 36
 
 Tensors (frames on axis 0):
   style        int32 [F, 12]    raw MusicCoCa tokens (-1 = masked)
@@ -67,6 +73,9 @@ SEED = 1234
 VARIANTS = {
     'f32': (_MODELS / 'depthformer', _MODELS / 'codec'),
     'f16': (_MODELS / 'depthformer_f16', _MODELS / 'codec_f16'),
+    # The codec has no 8-bit export; q8 is the lowest-traffic variant, so it
+    # pairs with the f16 codec (half the f32 codec's weight reads).
+    'q8': (_MODELS / 'depthformer_q8', _MODELS / 'codec_f16'),
 }
 
 
@@ -195,7 +204,7 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
   parser.add_argument('--frames_short', type=int, default=5)
   parser.add_argument('--frames_long', type=int, default=48)
-  parser.add_argument('--variants', default='f32,f16')
+  parser.add_argument('--variants', default='f32,f16,q8')
   args = parser.parse_args()
   styles = load_styles()
   results = {}
@@ -204,13 +213,15 @@ def main():
       rows, changes, desc = schedule(n, styles)
       results[(variant, kind)] = write(f'e2e_{kind}_{variant}', variant, rows,
                                        changes, desc)
-  if ('f32', 'long') in results and ('f16', 'long') in results:
+  for other in ('f16', 'q8'):
+    if ('f32', 'long') not in results or (other, 'long') not in results:
+      continue
     a = results[('f32', 'long')]['tokens']
-    b = results[('f16', 'long')]['tokens']
+    b = results[(other, 'long')]['tokens']
     same = np.all(a == b, axis=1)
     first = int(np.argmin(same)) if not same.all() else len(same)
-    print(f'f16 vs f32 golden tokens identical for the first {first} frames '
-          '(sampling amplifies weight rounding; expected to diverge)')
+    print(f'{other} vs f32 golden tokens identical for the first {first} '
+          'frames (sampling amplifies weight rounding; expected to diverge)')
 
 
 if __name__ == '__main__':

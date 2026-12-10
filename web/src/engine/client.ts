@@ -32,8 +32,9 @@
  */
 
 import type {CfgScales} from './controls.js';
-import type {EngineLoadProgress, EngineOptions, SamplingOptions} from './engine.js';
-import {EngineHost, type ControlMethod, type EngineControls, type HostEvent, type HostRequest, type HostStatus} from './host.js';
+import type {LimitsMode} from '../gpu/device.js';
+import type {EngineLoadProgress, SamplingOptions} from './engine.js';
+import {EngineHost, type ControlMethod, type EngineControls, type HostEvent, type HostLoadOptions, type HostRequest, type HostStatus} from './host.js';
 import type {AudioPlayer} from './player.js';
 import {SAMPLES_PER_FRAME} from './engine.js';
 
@@ -44,6 +45,8 @@ export interface ClientOptions {
   worker?: boolean;
   /** URL of the built worker module (default '/dist/engine/engine-worker.js'). */
   workerUrl?: string;
+  /** Device limits for the host's GPU device (default 'minimal'; see createGpu). */
+  limits?: LimitsMode;
 }
 
 export class EngineClient implements EngineControls {
@@ -56,14 +59,17 @@ export class EngineClient implements EngineControls {
   private onProgress: ((p: EngineLoadProgress) => void) | null = null;
   private readyWaiter: {resolve: (e: ReadyEvent) => void; reject: (e: Error) => void} | null = null;
   private destroyWaiter: (() => void) | null = null;
+  private readonly limits: LimitsMode;
 
   private constructor(opts: ClientOptions) {
     const onEvent = (e: HostEvent) => this.onEvent(e);
+    this.limits = opts.limits ?? 'minimal';
     if (opts.worker ?? true) {
       this.thread = 'worker';
       const w = new Worker(opts.workerUrl ?? '/dist/engine/engine-worker.js', {type: 'module', name: 'mrt-engine'});
       w.onmessage = (e: MessageEvent<HostEvent>) => onEvent(e.data);
       w.onerror = (e) => onEvent({type: 'error', message: `worker error: ${e.message}`});
+      w.onmessageerror = () => onEvent({type: 'error', message: 'worker message could not be deserialized'});
       this.worker = w;
       this.send = (m, transfer) => w.postMessage(m, transfer ?? []);
     } else {
@@ -114,11 +120,11 @@ export class EngineClient implements EngineControls {
   }
 
   /** Creates the GPU device in the host thread and loads both bundles. */
-  load(opts: Omit<EngineOptions, 'onProgress'> = {}, onProgress?: (p: EngineLoadProgress) => void): Promise<ReadyEvent> {
+  load(opts: HostLoadOptions = {}, onProgress?: (p: EngineLoadProgress) => void): Promise<ReadyEvent> {
     this.onProgress = onProgress ?? null;
     return new Promise((resolve, reject) => {
       this.readyWaiter = {resolve, reject};
-      this.send({type: 'load', opts});
+      this.send({type: 'load', opts, limits: this.limits});
     });
   }
 

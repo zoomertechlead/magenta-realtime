@@ -46,17 +46,28 @@
  * demo runs it in a Worker via EngineHost / EngineClient).
  */
 
-import {Codec, uploadCodecWeights, type CodecMeta} from '../codec/codec.js';
-import {Depthformer} from '../depthformer/depthformer.js';
+import {Codec, uploadCodecWeights, type CodecMeta, type CodecOptions, type CodecWeightPrecision} from '../codec/codec.js';
+import {Depthformer, type DepthformerStats} from '../depthformer/depthformer.js';
 import {openBundle, type Bundle, type Progress, type WeightStore} from '../bundle/bundle.js';
-import type {Gpu} from '../gpu/device.js';
+import {watchGpuErrors, withGpuErrorScope, type Gpu, type GpuErrorEvent} from '../gpu/device.js';
 import {Plan} from '../gpu/plan.js';
 import {regionOf} from '../gpu/readback.js';
 import {StepRunner, type PendingStep} from '../gpu/runner.js';
 import {GpuProfiler, type SegmentStat} from '../gpu/timing.js';
 import {ConditioningState, type CfgScales} from './controls.js';
+import {resolveEngineTuning, type EngineTuning} from './tuning.js';
 
-export type WeightsVariant = 'f16' | 'f32';
+/**
+ * Weight bundles:
+ *  - 'f16': depthformer_f16/ + codec_f16/ (default; 426 + 78 MB);
+ *  - 'f32': depthformer/ + codec/ (852 + 152 MB);
+ *  - 'q8':  depthformer_q8/ (8-bit matrices, f16 group scales; 253 MB) +
+ *           codec_f16/. The codec has no 8-bit export, and q8 exists to
+ *           minimize weight traffic, so it pairs with the f16 codec (73 MB
+ *           of codec weights read per frame instead of 146 MB for f32).
+ */
+export type WeightsVariant = 'f16' | 'f32' | 'q8';
+export const WEIGHTS_VARIANTS: readonly WeightsVariant[] = ['f16', 'f32', 'q8'];
 
 export const SAMPLE_RATE = 48000;
 export const FRAME_RATE = 25;
@@ -84,9 +95,9 @@ export interface SamplingOptions {
 }
 
 export interface EngineOptions extends SamplingOptions {
-  /** Weight bundles: 'f16' (default, 504 MB) or 'f32' (1004 MB). */
+  /** Weight bundles: 'f16' (default, 504 MB), 'f32' (1004 MB) or 'q8' (331 MB); see WeightsVariant. */
   variant?: WeightsVariant;
-  /** Directory holding depthformer{,_f16}/ and codec{,_f16}/ (default '/models/mrt2_small'). */
+  /** Directory holding depthformer{,_f16,_q8}/ and codec{,_f16}/ (default '/models/mrt2_small'). */
   modelBaseUrl?: string;
   /** Explicit bundle URLs (override variant / modelBaseUrl). */
   depthformerUrl?: string;
@@ -100,6 +111,31 @@ export interface EngineOptions extends SamplingOptions {
   inFlight?: number;
   /** Per-segment GPU timing from the start (see setProfiling). */
   profile?: boolean;
+  /**
+   * Depthformer plan builder: 'fused' (default, ~244 dispatches) or
+   * 'reference' (one dispatch per op, ~425; f16 / f32 only). Overrides
+   * `tuning.depthformerPipeline`.
+   */
+  pipeline?: 'fused' | 'reference';
+  /**
+   * Hardware tuning (JSON from the model benchmark's Calibrate step or from
+   * calibrateDepthformer / calibrateCodec): Depthformer matvec launch shapes
+   * and switches, codec tiles. Any subset; missing parts use the defaults.
+   * Tunings change speed, not results (float32 summation order aside).
+   */
+  tuning?: EngineTuning;
+  /** Codec weight precision on the GPU (default 'keep': as stored). */
+  codecWeightPrecision?: CodecWeightPrecision;
+  /** Codec build options (iSTFT variants, split-K target, programmatic tiles). */
+  codecOptions?: Pick<CodecOptions, 'istftSymmetry' | 'istftCompensated' | 'targetWorkgroups' | 'tileFn'>;
+  /**
+   * Called for every uncaptured GPU error and for device loss while the
+   * engine exists (default: console.error). After one, `nextFrame()`
+   * rejects (the GPU skips invalid command buffers, so the audio would be
+   * wrong), unless `failOnGpuError` is false.
+   */
+  onGpuError?: (e: GpuErrorEvent) => void;
+  failOnGpuError?: boolean;
 }
 
 export interface EngineFrame {
@@ -143,6 +179,20 @@ export interface EngineInfo {
   variant: WeightsVariant;
   depthformerUrl: string;
   codecUrl: string;
+  /** Depthformer plan builder and matrix storage ('f32' | 'f16' | 'q8'). */
+  pipeline: 'fused' | 'reference';
+  depthformerWeights: string;
+  /** Codec weight dtype on the GPU ('f16' | 'f32' | mixed via codecWeightPrecision). */
+  codecWeights: string;
+  /** Depthformer weight bytes read per frame (conditioning changed / unchanged). */
+  depthformerBytesPerFrame: number;
+  depthformerBytesPerFrameCondUnchanged: number;
+  /** Codec weight bytes read per frame. */
+  codecBytesPerFrame: number;
+  /** True if a tuning was applied (which parts). */
+  tuned: {depthformer: boolean; codec: boolean};
+  /** Device limits mode ('max' | 'minimal' | 'custom'), if known. */
+  limitsMode: string;
   dispatchesPerFrame: number;
   depthformerDispatches: number;
   codecDispatches: number;
@@ -197,6 +247,8 @@ export class MagentaEngine {
   private readonly busyMs: number[] = [];
   private readonly latMs: number[] = [];
   private readonly readyTimes: number[] = [];
+  private readonly errorWatch: ReturnType<typeof watchGpuErrors>;
+  private readonly failOnGpuError: boolean;
 
   private constructor(
     readonly gpu: Gpu,
@@ -205,14 +257,17 @@ export class MagentaEngine {
     private readonly codecWeights: WeightStore,
     opts: EngineOptions,
     info: Omit<EngineInfo, 'dispatchesPerFrame' | 'depthformerDispatches' | 'codecDispatches' | 'submitsPerFrame' | 'readbackBytesPerFrame' | 'segments'>,
+    errorWatch: ReturnType<typeof watchGpuErrors>,
   ) {
+    this.errorWatch = errorWatch;
+    this.failOnGpuError = opts.failOnGpuError ?? true;
     this.plan = new Plan('engine').add(depthformer.plan).add(codec.plan);
     const readback = [regionOf(codec.audio)];
     if (opts.readTokens ?? true) readback.push(regionOf(depthformer.tokens));
     this.inFlightTarget = Math.max(1, Math.trunc(opts.inFlight ?? 2));
-    // Params (sampling) are flushed in submitOne's prepare, after onBeforeSubmit,
-    // so a change made there applies to that very frame.
-    this.runner = new StepRunner(gpu, {plan: this.plan, readback, slots: this.inFlightTarget});
+    // StepRunner flushes params after submitOne's prepare (which runs
+    // onBeforeSubmit), so a sampling change made there applies to that frame.
+    this.runner = new StepRunner(gpu, {plan: this.plan, readback, slots: this.inFlightTarget, params: depthformer.params});
     this.info = {
       ...info,
       dispatchesPerFrame: this.plan.dispatchCount,
@@ -228,23 +283,43 @@ export class MagentaEngine {
   /** Default bundle URLs of a variant. */
   static bundleUrls(variant: WeightsVariant = 'f16', modelBaseUrl = '/models/mrt2_small'): {depthformer: string; codec: string} {
     const base = modelBaseUrl.replace(/\/+$/, '');
-    const sfx = variant === 'f16' ? '_f16' : '';
-    return {depthformer: `${base}/depthformer${sfx}`, codec: `${base}/codec${sfx}`};
+    switch (variant) {
+      case 'f16':
+        return {depthformer: `${base}/depthformer_f16`, codec: `${base}/codec_f16`};
+      case 'f32':
+        return {depthformer: `${base}/depthformer`, codec: `${base}/codec`};
+      case 'q8':
+        return {depthformer: `${base}/depthformer_q8`, codec: `${base}/codec_f16`};
+      default:
+        throw new Error(`unknown weights variant "${variant as string}" (expected ${WEIGHTS_VARIANTS.join(', ')})`);
+    }
   }
 
-  /** Fetches (or reads from cache) both bundles, uploads them and builds the composed plan. */
+  /**
+   * Fetches (or reads from cache) both bundles, uploads them and builds the
+   * composed plan. Every GPU object is created here, inside GPU error
+   * scopes: a shader, binding or buffer this device rejects fails the load
+   * with a message naming it, never the first frame.
+   */
   static async load(gpu: Gpu, opts: EngineOptions = {}): Promise<MagentaEngine> {
     const t0 = performance.now();
     const variant = opts.variant ?? 'f16';
-    if (variant !== 'f16' && variant !== 'f32') throw new Error(`unknown weights variant "${variant}"`);
-    const urls = MagentaEngine.bundleUrls(variant, opts.modelBaseUrl);
+    const urls = MagentaEngine.bundleUrls(variant, opts.modelBaseUrl); // throws on an unknown variant
     const dfUrl = opts.depthformerUrl ?? urls.depthformer;
     const codecUrl = opts.codecUrl ?? urls.codec;
     const cache = opts.cache ?? true;
     const report = opts.onProgress ?? (() => {});
+    const tuning = resolveEngineTuning(opts.tuning);
     report({phase: 'manifest', loadedBytes: 0, totalBytes: 0, cachedBytes: 0});
-    const [dfManifest, cb] = await Promise.all([openBundle(dfUrl, {cache}), openBundle(codecUrl, {cache})]);
-    const prog = {df: {loaded: 0, total: shardBytes(dfManifest), cached: 0}, codec: {loaded: 0, total: shardBytes(cb), cached: 0}};
+    const [db, cb] = await Promise.all([openBundle(dfUrl, {cache}), openBundle(codecUrl, {cache})]);
+    const isQ8 = !!(db.meta as {quantization?: unknown}).quantization;
+    let pipeline = opts.pipeline ?? tuning.depthformerPipeline ?? 'fused';
+    if (pipeline === 'reference' && isQ8) {
+      if (opts.pipeline === 'reference') throw new Error("MagentaEngine: pipeline 'reference' does not support the q8 Depthformer bundle; use 'fused'");
+      console.warn("MagentaEngine: tuning asks for the 'reference' Depthformer pipeline, which has no q8 path; using 'fused'");
+      pipeline = 'fused';
+    }
+    const prog = {df: {loaded: 0, total: shardBytes(db), cached: 0}, codec: {loaded: 0, total: shardBytes(cb), cached: 0}};
     const emit = (phase: EngineLoadProgress['phase']) =>
       report({
         phase,
@@ -259,40 +334,63 @@ export class MagentaEngine {
       s.cached = p.cachedBytes;
       emit(phase);
     };
-    emit('depthformer');
-    const df = await Depthformer.load(gpu, dfUrl, {
-      cache,
-      onProgress: track('df', 'depthformer'),
-      temperature: opts.temperature,
-      topK: opts.topK,
-      seed: opts.seed,
-    });
+    let df: Depthformer | null = null;
     let cw: WeightStore | null = null;
+    let codec: Codec | null = null;
+    // Watch from the start: an error raised outside the scopes below (e.g.
+    // by a concurrent user of the device) still reaches onGpuError.
+    const watch = watchGpuErrors(gpu, opts.onGpuError);
     try {
-      // Codec.load has no progress callback: upload through the codec's own
-      // upload rule (uploadCodecWeights) on a bundle whose upload() reports.
-      const upload = cb.upload.bind(cb);
-      const onCodec = track('codec', 'codec');
-      (cb as {upload: Bundle['upload']}).upload = (g, o = {}) =>
-        upload(g, {...o, onProgress: (p) => (o.onProgress?.(p), onCodec(p))});
-      emit('codec');
-      cw = await uploadCodecWeights(gpu, cb);
-      emit('build');
-      const codec = await Codec.create(gpu, cw, cb.meta as unknown as CodecMeta, {tokens: df.codecTokens, label: 'codec'});
-      const engine = new MagentaEngine(gpu, df, codec, cw, opts, {
-        variant,
-        depthformerUrl: dfUrl,
-        codecUrl,
-        weightBytes: df.stats.weightBytes + cw.totalBytes,
-        loadMs: 0,
-        outputGain: codec.int16Spec.gain,
+      return await withGpuErrorScope(gpu, `MagentaEngine.load(${variant})`, async () => {
+        emit('depthformer');
+        df = await Depthformer.fromBundle(gpu, db, {
+          onProgress: track('df', 'depthformer'),
+          temperature: opts.temperature,
+          topK: opts.topK,
+          seed: opts.seed,
+          pipeline,
+          tuning: tuning.depthformer,
+        });
+        emit('codec');
+        cw = await uploadCodecWeights(gpu, cb, {precision: opts.codecWeightPrecision, onProgress: track('codec', 'codec')});
+        emit('build');
+        codec = await Codec.create(gpu, cw, cb.meta as unknown as CodecMeta, {
+          ...opts.codecOptions,
+          tokens: df.codecTokens,
+          label: 'codec',
+          tuning: tuning.codec,
+        });
+        const dfs: DepthformerStats = df.stats;
+        const codecDtypes = new Set<string>();
+        for (const n of cw.names()) if (n.endsWith('/w')) codecDtypes.add(cw.get(n).dtype);
+        const engine = new MagentaEngine(gpu, df, codec, cw, opts, {
+          variant,
+          depthformerUrl: dfUrl,
+          codecUrl,
+          pipeline,
+          depthformerWeights: dfs.weightKind ?? '?',
+          codecWeights: [...codecDtypes].sort().join('+'),
+          depthformerBytesPerFrame: dfs.weightBytesReadPerFrame,
+          depthformerBytesPerFrameCondUnchanged: dfs.weightBytesReadPerFrameCondUnchanged ?? dfs.weightBytesReadPerFrame,
+          codecBytesPerFrame: codec.layers.reduce((a, l) => a + l.weightBytes, 0),
+          tuned: {depthformer: !!tuning.depthformer, codec: !!tuning.codec},
+          limitsMode: gpu.limitsMode ?? 'max',
+          weightBytes: dfs.weightBytes + cw.totalBytes,
+          loadMs: 0,
+          outputGain: codec.int16Spec.gain,
+        }, watch);
+        // Pipelines compile asynchronously but are awaited above; drain the
+        // queue (buffer inits, resets) so errors land inside the scope.
+        await gpu.queue.onSubmittedWorkDone();
+        (engine.info as {loadMs: number}).loadMs = performance.now() - t0;
+        emit('ready');
+        return engine;
       });
-      (engine.info as {loadMs: number}).loadMs = performance.now() - t0;
-      emit('ready');
-      return engine;
     } catch (e) {
-      cw?.destroy();
-      df.destroy();
+      watch.stop();
+      (codec as Codec | null)?.destroy();
+      (cw as WeightStore | null)?.destroy();
+      (df as Depthformer | null)?.destroy();
       throw e;
     }
   }
@@ -390,7 +488,6 @@ export class MagentaEngine {
       epoch = this.epoch;
       this.onBeforeSubmit?.(index);
       this.depthformer.setConditioning(this.controls.next());
-      for (const p of this.depthformer.params) p.flush();
       submittedAt = performance.now();
     });
     this.submittedFrames++;
@@ -411,6 +508,10 @@ export class MagentaEngine {
   private async nextFrameLocked(): Promise<EngineFrame> {
     for (;;) {
       if (this.destroyed) throw new Error('MagentaEngine destroyed');
+      const err = this.errorWatch.first;
+      if (err && this.failOnGpuError) {
+        throw new Error(`MagentaEngine: GPU ${err.kind} error, output is not valid (${this.errorWatch.count} error(s); first: ${err.message})`);
+      }
       // Frames submitted under an old epoch were from before reset(); the
       // new stream starts at index 0, so stale entries only get dropped.
       while (this.queue.length < this.inFlightTarget) await this.submitOne();
@@ -508,6 +609,12 @@ export class MagentaEngine {
     this.codec.destroy();
     this.codecWeights.destroy();
     this.depthformer.destroy();
+    this.errorWatch.stop();
+  }
+
+  /** Uncaptured GPU errors (and device loss) seen since load. */
+  get gpuErrors(): {count: number; first: GpuErrorEvent | null} {
+    return {count: this.errorWatch.count, first: this.errorWatch.first};
   }
 }
 

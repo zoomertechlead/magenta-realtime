@@ -23,3 +23,5 @@ export * from './ring.js';
 export * from './host.js';
 export * from './client.js';
 export * from './player.js';
+export * from './tuning.js';
+export * from './parity.js';

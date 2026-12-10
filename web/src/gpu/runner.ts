@@ -75,12 +75,15 @@ export class StepRunner {
 
   /**
    * Encodes and submits one step. `prepare` runs right before encoding and
-   * is where per-step inputs are written (queue.writeBuffer / writeTensor).
+   * is where per-step inputs are written (queue.writeBuffer / writeTensor);
+   * `params` are flushed after it, so changes made in `prepare` count.
    */
   async submit(prepare?: () => void): Promise<PendingStep> {
     const slot = this.ring ? await this.ring.acquire() : null;
-    for (let i = 0; i < this.params.length; i++) this.params[i].flush();
+    // prepare() first, so a parameter it changes applies to this very step
+    // (ParamBlock.flush only writes when dirty; both writes precede the submit).
     if (prepare) prepare();
+    for (let i = 0; i < this.params.length; i++) this.params[i].flush();
     const enc = this.gpu.device.createCommandEncoder();
     const prof = this.profiler;
     if (prof) prof.beginFrame();

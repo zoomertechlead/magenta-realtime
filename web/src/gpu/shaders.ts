@@ -171,6 +171,18 @@ export class PipelineCache {
   }
 
   private async compile(spec: PipelineSpec): Promise<CompiledPipeline> {
+    // Checked here (at build / load time) so a kernel that needs more than
+    // this device allows fails with its name, not as an anonymous
+    // validation error of a bind group layout.
+    const storage = spec.bindings.filter((b) => b !== 'uniform').length;
+    const uniforms = spec.bindings.length - storage;
+    const lim = this.device.limits;
+    if (storage > lim.maxStorageBuffersPerShaderStage || uniforms > lim.maxUniformBuffersPerShaderStage) {
+      throw new ShaderError(
+        `"${spec.label}" binds ${storage} storage / ${uniforms} uniform buffers; this device allows ` +
+          `${lim.maxStorageBuffersPerShaderStage} / ${lim.maxUniformBuffersPerShaderStage} per shader stage`,
+      );
+    }
     const module = await this.module(spec.code, spec.label);
     const layout = this.bindGroupLayout(spec.bindings);
     try {

@@ -47,7 +47,7 @@
  * extra work in the production plan.
  */
 
-import type {Bundle, WeightStore} from '../bundle/bundle.js';
+import type {Bundle, Progress, WeightStore} from '../bundle/bundle.js';
 import {openBundle} from '../bundle/bundle.js';
 import type {Gpu} from '../gpu/device.js';
 import {BufferRegistry, readTensor, reshape, type Tensor} from '../gpu/buffers.js';
@@ -211,7 +211,11 @@ type StateEntry =
 
 /** Uploads a codec bundle in its stored dtypes (biases of the input layer
  * as f32, which matvec requires; `istft/window` is not needed). */
-export async function uploadCodecWeights(gpu: Gpu, bundle: Bundle, opts: {precision?: CodecWeightPrecision} = {}): Promise<WeightStore> {
+export async function uploadCodecWeights(
+  gpu: Gpu,
+  bundle: Bundle,
+  opts: {precision?: CodecWeightPrecision; onProgress?: (p: Progress) => void} = {},
+): Promise<WeightStore> {
   const p = opts.precision ?? 'keep';
   const early = /^(input|iru|block0|block1)\//;
   return bundle.upload(gpu, {
@@ -221,6 +225,7 @@ export async function uploadCodecWeights(gpu: Gpu, bundle: Bundle, opts: {precis
       if (name.endsWith('/w') && (p === 'f16' || (p === 'f16-early' && early.test(name)))) return 'f16';
       return 'keep';
     },
+    onProgress: opts.onProgress,
     label: 'codec',
   });
 }
@@ -271,12 +276,21 @@ export class Codec {
   }
 
   /** Opens a bundle URL (e.g. '/models/mrt2_small/codec'), uploads and builds. */
-  static async load(gpu: Gpu, url: string, opts: CodecOptions & {cache?: boolean; weightPrecision?: CodecWeightPrecision}): Promise<Codec> {
+  static async load(
+    gpu: Gpu,
+    url: string,
+    opts: CodecOptions & {cache?: boolean; weightPrecision?: CodecWeightPrecision; onProgress?: (p: Progress) => void},
+  ): Promise<Codec> {
     const bundle = await openBundle(url, {cache: opts.cache});
-    const weights = await uploadCodecWeights(gpu, bundle, {precision: opts.weightPrecision});
-    const codec = await Codec.create(gpu, weights, bundle.meta as unknown as CodecMeta, opts);
-    codec.ownedWeights = weights;
-    return codec;
+    const weights = await uploadCodecWeights(gpu, bundle, {precision: opts.weightPrecision, onProgress: opts.onProgress});
+    try {
+      const codec = await Codec.create(gpu, weights, bundle.meta as unknown as CodecMeta, opts);
+      codec.ownedWeights = weights;
+      return codec;
+    } catch (e) {
+      weights.destroy();
+      throw e;
+    }
   }
 
   /** Builds the codec on already uploaded weights (see uploadCodecWeights). */
