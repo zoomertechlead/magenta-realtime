@@ -42,12 +42,13 @@ test('sample: Gumbel-max matches the CPU reference (temperature, top-k, soft cap
   const counters = new CounterSet(t.gpu, ['frame']);
   t.defer(() => counters.state.buffer.destroy());
   const configs = [
-    {count: 1024, temperature: 1, topK: 0, softCap: 30},
+    {count: 1024, temperature: 1, topK: 1024, softCap: 30},
+    {count: 50, temperature: 1, topK: 0, softCap: 0}, // golden: top_k <= 0 acts as k = 1
     {count: 1024, temperature: 1.3, topK: 40, softCap: 30},
     {count: 1000, temperature: 0.7, topK: 1, softCap: 0},
     {count: 300, temperature: 2, topK: 299, softCap: 0},
     {count: 4097, temperature: 1, topK: 17, softCap: 0},
-    {count: 37, temperature: 1, topK: 0, softCap: 0, cfg: 1.5},
+    {count: 37, temperature: 1, topK: 37, softCap: 0, cfg: 1.5},
   ];
   let seed = 10;
   let checked = 0;
@@ -102,7 +103,7 @@ test('sample: Gumbel-max matches the CPU reference (temperature, top-k, soft cap
 test('sample: empirical distribution follows softmax(l / T)', async (t) => {
   const logits = new Float32Array([0, 1, 2, -1, 0.5]);
   const T = 0.8;
-  const params = createSamplingParams(t.gpu, {temperature: T, topK: 0, seed: 7});
+  const params = createSamplingParams(t.gpu, {temperature: T, topK: 5, seed: 7});
   t.defer(() => params.buffer.destroy());
   const N = 4000;
   // One dispatch per draw, each with a different static RNG step.

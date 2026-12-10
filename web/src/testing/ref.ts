@@ -204,7 +204,7 @@ export function attentionRef(o: {
   return out;
 }
 
-// --- RNG / sampling (bit-compatible with WGSL_RNG) ---
+// --- RNG (bit-compatible with WGSL_RNG in kernels/common.ts) ---
 
 export function pcgHash(v: number): number {
   const state = (Math.imul(v >>> 0, 747796405) + 2891336453) >>> 0;
@@ -224,7 +224,59 @@ export interface SampleRefResult {
   scores: Float64Array;
 }
 
-/** Mirrors kernels/sample.ts. `logits` is the range [start, start+count). */
+// --- Golden-spec sampling noise (depthformer_golden.py section 6) ---
+
+/** pcg4d (Jarzynski & Olano 2020) on u32 words; returns all 4 outputs. */
+export function pcg4dRef(x: number, y: number, z: number, w: number): [number, number, number, number] {
+  let a = (Math.imul(x >>> 0, 1664525) + 1013904223) >>> 0;
+  let b = (Math.imul(y >>> 0, 1664525) + 1013904223) >>> 0;
+  let c = (Math.imul(z >>> 0, 1664525) + 1013904223) >>> 0;
+  let d = (Math.imul(w >>> 0, 1664525) + 1013904223) >>> 0;
+  a = (a + Math.imul(b, d)) >>> 0;
+  b = (b + Math.imul(c, a)) >>> 0;
+  c = (c + Math.imul(a, b)) >>> 0;
+  d = (d + Math.imul(b, c)) >>> 0;
+  a = (a ^ (a >>> 16)) >>> 0;
+  b = (b ^ (b >>> 16)) >>> 0;
+  c = (c ^ (c >>> 16)) >>> 0;
+  d = (d ^ (d >>> 16)) >>> 0;
+  a = (a + Math.imul(b, d)) >>> 0;
+  b = (b + Math.imul(c, a)) >>> 0;
+  c = (c + Math.imul(a, b)) >>> 0;
+  d = (d + Math.imul(b, c)) >>> 0;
+  return [a, b, c, d];
+}
+
+/** u = (f32(h >> 9) + 0.5) * 2^-23, h = pcg4d(seed, frame, level, i).x (exact). */
+export function hashUniformRef(seed: number, frame: number, level: number, i: number): number {
+  const h = pcg4dRef(seed, frame, level, i)[0];
+  return ((h >>> 9) + 0.5) * 2 ** -23;
+}
+
+const ATANH_C = Array.from({length: 8}, (_, n) => Math.fround(1 / (2 * n + 1)));
+
+/** E = -log(u) as the golden model computes it in f32. */
+export function negLogUniformRef(u: number): number {
+  const f = Math.fround;
+  if (u < 0.5) return f(-Math.log(u));
+  const v = f(1 - u);
+  const z = f(v / f(2 - v));
+  const z2 = f(z * z);
+  let s = ATANH_C[7];
+  for (let n = 6; n >= 0; n--) s = f(f(s * z2) + ATANH_C[n]);
+  return f(f(2 * z) * s);
+}
+
+/** G = -log(E), f32. */
+export function gumbelRef(seed: number, frame: number, level: number, i: number): number {
+  return Math.fround(-Math.log(negLogUniformRef(hashUniformRef(seed, frame, level, i))));
+}
+
+/**
+ * Mirrors kernels/sample.ts (= golden `sample_level`, plus optional soft cap
+ * and CFG). `logits` is the range [start, start+count). Scores are computed
+ * in f32 like the golden model; `margin` is the best-vs-second score gap.
+ */
 export function sampleRef(o: {
   logits: Arr;
   uncond?: Arr;
@@ -236,28 +288,26 @@ export function sampleRef(o: {
   step: number;
   salt: number;
 }): SampleRefResult {
+  const f = Math.fround;
   const n = o.logits.length;
-  const cap = (x: number) => (o.softCap ? o.softCap * Math.tanh(x / o.softCap) : x);
+  const cap = (x: number) => (o.softCap ? f(o.softCap * f(Math.tanh(f(x / o.softCap)))) : f(x));
   const l = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     let v = cap(o.logits[i]);
-    if (o.uncond) v = v + (o.cfgScale ?? 0) * (v - cap(o.uncond[i]));
-    l[i] = Math.fround(v);
+    if (o.uncond) v = f(v + f((o.cfgScale ?? 0) * f(v - cap(o.uncond[i]))));
+    l[i] = v;
   }
+  const greedy = o.temperature <= 0 || o.topK === 1;
   let thresh = -Infinity;
-  if (o.topK > 0 && o.topK < n) {
+  const k = Math.min(Math.max(Math.trunc(o.topK), 1), n);
+  if (!greedy && k < n) {
     const sorted = Array.from(l).sort((a, b) => b - a);
-    thresh = sorted[o.topK - 1];
+    thresh = sorted[k - 1];
   }
   const scores = new Float64Array(n).fill(-Infinity);
   for (let i = 0; i < n; i++) {
     if (l[i] < thresh) continue;
-    let s = l[i];
-    if (o.temperature > 0) {
-      const u = randUniformRef(o.seed, o.step, o.salt, i);
-      s += o.temperature * -Math.log(-Math.log(u));
-    }
-    scores[i] = s;
+    scores[i] = greedy ? l[i] : f(l[i] + f(f(o.temperature) * gumbelRef(o.seed, o.step, o.salt, i)));
   }
   let best = 0;
   for (let i = 1; i < n; i++) if (scores[i] > scores[best]) best = i;

@@ -188,7 +188,7 @@ test('demo: toy 2-layer streaming transformer, one submit + one readback per ste
   const counters = new CounterSet(gpu, ['step']);
   t.defer(() => counters.state.buffer.destroy());
   const step = counters.counter('step');
-  const sampling = createSamplingParams(gpu, {temperature: TEMP, topK: 0, seed: SEED});
+  const sampling = createSamplingParams(gpu, {temperature: TEMP, topK: V, seed: SEED});
   t.defer(() => sampling.buffer.destroy());
 
   // ---- build the plan once ----
@@ -264,7 +264,7 @@ test('demo: toy 2-layer streaming transformer, one submit + one readback per ste
 
     const refLogits = cpu.forward(prev, conds[s]);
     expectClose(gpuLogits, refLogits, {atol: 2e-4, rtol: 1e-3, label: `step ${s} logits`});
-    const ref = sampleRef({logits: gpuLogits, temperature: TEMP, topK: 0, seed: SEED, step: s, salt: 0});
+    const ref = sampleRef({logits: gpuLogits, temperature: TEMP, topK: V, seed: SEED, step: s, salt: 0});
     assert(
       tok === ref.index || Math.abs(ref.scores[tok] - ref.scores[ref.index]) < 1e-4,
       `step ${s}: GPU sampled ${tok}, reference ${ref.index}`,
