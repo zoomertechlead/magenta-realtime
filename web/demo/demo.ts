@@ -19,13 +19,16 @@
  * (EngineClient), audio goes worker -> ring -> AudioWorklet (AudioPlayer);
  * this thread only handles the UI. Served by `npm run dev` at /demo/.
  *
- * URL options: variant=f16|f32, worker=0, port=1, lead=<frames>,
- * startFrames=<frames>, models=<base url>, autoload=1.
+ * URL options: variant=f16|q8|f32, tuning=auto|stored|file|none (which saved
+ * EngineTuning to apply, see engine/tuning.ts), pipeline=fused|reference,
+ * worker=0, port=1, lead=<frames>, startFrames=<frames>, models=<base url>,
+ * autoload=1.
  * `window.__mrtDemo` exposes state for automated checks (scripts/demo_check.mjs).
  */
 
 import {EngineClient, type ReadyEvent} from '../src/engine/client.js';
-import {FRAME_MS, SAMPLE_RATE, type EngineLoadProgress} from '../src/engine/engine.js';
+import {FRAME_MS, SAMPLE_RATE, WEIGHTS_VARIANTS, type EngineLoadProgress, type WeightsVariant} from '../src/engine/engine.js';
+import {describeTuning, findTuning, type EngineTuning} from '../src/engine/tuning.js';
 import type {HostStatus} from '../src/engine/host.js';
 import {AudioPlayer} from '../src/engine/player.js';
 import type {PlayerStats} from '../src/engine/ring.js';
@@ -47,6 +50,8 @@ const state = {
   framesSeen: 0,
   errors: [] as string[],
   transport: '' as string,
+  /** The tuning applied at load and where it came from. */
+  tuning: null as {from: string; description: string; tuning: EngineTuning | null} | null,
 };
 (window as unknown as {__mrtDemo: typeof state}).__mrtDemo = state;
 
@@ -275,25 +280,51 @@ async function load(): Promise<void> {
   btn.disabled = true;
   $<HTMLSelectElement>('variant').disabled = true;
   state.phase = 'loading';
-  const variant = $<HTMLSelectElement>('variant').value as 'f16' | 'f32';
+  const variant = $<HTMLSelectElement>('variant').value as WeightsVariant;
+  $<HTMLSelectElement>('tuning-src').disabled = true;
   client = EngineClient.create({worker: q.get('worker') !== '0'});
-  client.onError = (m) => showError(`Engine error: ${m}`);
+  client.onError = (m) => {
+    showError(`Engine error: ${m}`);
+    // A GPU error stops generation (the engine refuses to return invalid audio).
+    if (/^GPU /.test(m) && state.phase === 'running') stop();
+  };
   client.onStatus = onStatus;
   const t0 = performance.now();
   try {
-    const ready = await client.load({variant, modelBaseUrl: q.get('models') ?? undefined}, onProgress);
+    const modelBaseUrl = q.get('models') ?? undefined;
+    const prefer = (q.get('tuning') ?? $<HTMLSelectElement>('tuning-src').value) as 'auto' | 'stored' | 'file' | 'none';
+    let found: Awaited<ReturnType<typeof findTuning>> = {tuning: null, from: 'none'};
+    try {
+      found = await findTuning({modelBaseUrl, prefer});
+    } catch (e) {
+      showError(`Ignoring the saved tuning: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    state.tuning = {from: found.from, description: describeTuning(found.tuning), tuning: found.tuning};
+    $('tuning-status').textContent = `Tuning: ${state.tuning.description}${found.from !== 'none' ? ` (from ${found.from === 'file' ? 'models/…/tuning.json' : 'this browser'})` : ''}`;
+    const pipeline = q.get('pipeline');
+    const ready = await client.load({
+      variant,
+      modelBaseUrl,
+      tuning: found.tuning ?? undefined,
+      ...(pipeline === 'fused' || pipeline === 'reference' ? {pipeline} : {}),
+    }, onProgress);
     state.ready = ready;
     state.phase = 'ready';
     const i = ready.info;
     $('load-status').textContent = `Loaded ${variant} in ${((performance.now() - t0) / 1000).toFixed(1)} s · ` +
-      `${i.dispatchesPerFrame} dispatches / frame in 1 submit · engine thread: ${ready.thread}`;
+      `${i.dispatchesPerFrame} dispatches / frame in 1 submit (Depthformer ${i.pipeline}, ${i.depthformerWeights}; codec ${i.codecWeights}) · engine thread: ${ready.thread}`;
     $('bar').style.width = '100%';
     for (const f of applyAll) f();
     for (const id of ['start', 'reset']) $<HTMLButtonElement>(id).disabled = false;
   } catch (e) {
     state.phase = 'error';
     showError(`Loading failed: ${e instanceof Error ? e.message : String(e)}`);
+    // The worker may hold a half-initialized device; start from a fresh one.
+    void client?.destroy().catch(() => {});
+    client = null;
     btn.disabled = false;
+    $<HTMLSelectElement>('variant').disabled = false;
+    $<HTMLSelectElement>('tuning-src').disabled = false;
   }
 }
 
@@ -372,7 +403,9 @@ async function main(): Promise<void> {
   }
   setupControls();
   buildKeyboard();
-  if (q.get('variant') === 'f32') $<HTMLSelectElement>('variant').value = 'f32';
+  const v = q.get('variant');
+  if (v && (WEIGHTS_VARIANTS as readonly string[]).includes(v)) $<HTMLSelectElement>('variant').value = v;
+  window.addEventListener('unhandledrejection', (e) => showError(`Unhandled error: ${e.reason instanceof Error ? e.reason.message : String(e.reason)}`));
   $('load').addEventListener('click', () => void load());
   $('start').addEventListener('click', () => void start());
   $('stop').addEventListener('click', stop);

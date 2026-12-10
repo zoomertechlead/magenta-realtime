@@ -6,8 +6,8 @@
   <title>mrt-web model benchmark</title>
   <link rel="icon" href="data:,">
   <style>
-    body { font: 14px/1.45 system-ui, sans-serif; margin: 20px auto; max-width: 1000px; padding: 0 20px; color: #1d232b; }
-    h1 { font-size: 20px; }
+    body { font: 14px/1.45 system-ui, sans-serif; margin: 20px auto; max-width: 1060px; padding: 0 20px; color: #1d232b; }
+    h1 { font-size: 20px; } h2 { font-size: 15px; } h3 { font-size: 14px; }
     pre { font: 12px/1.4 ui-monospace, monospace; background: #f6f7f9; padding: 10px; border-radius: 6px; white-space: pre-wrap; }
     table { border-collapse: collapse; margin: 8px 0; font-variant-numeric: tabular-nums; }
     th, td { border-bottom: 1px solid #e1e4e8; padding: 4px 10px; text-align: right; }
@@ -15,26 +15,46 @@
     th { font-size: 12px; color: #69727d; font-weight: 600; }
     textarea { width: 100%; height: 180px; font: 11px ui-monospace, monospace; }
     .good { color: #1a7f37; } .bad { color: #c62828; } .muted { color: #69727d; font-size: 12.5px; }
+    .banner { padding: 8px 12px; border-radius: 6px; background: #fdecea; color: #8a1c13; font-weight: 600; }
+    .box { background: #f6f7f9; border-radius: 6px; padding: 10px 14px; margin: 10px 0; }
     button { font: inherit; padding: 4px 12px; }
   </style>
 </head>
 <body>
   <h1>mrt2_small model benchmark (WebGPU)</h1>
-  <p class="muted">Times the Depthformer, the codec and the composed engine after warm-up, for the f16 and f32 weights.
-    Query parameters: <code>?frames=50&amp;warmup=5&amp;variants=f16,f32</code>. Keep this tab in the foreground while it runs.
-    Status: <strong id="status">running…</strong></p>
+  <div class="box">
+    <p>Measures the q8, f16 and f32 weights: the Depthformer, the codec and the composed engine (one frame at a time and
+      back to back), streaming with 2 frames in flight, per-segment GPU time, parity with the NumPy golden model,
+      and an A/B of the Depthformer pipeline switches and the codec tiles. All frames are timed after warm-up.</p>
+    <p id="plan"></p>
+    <p><label><input type="checkbox" id="cal"> Also calibrate (times candidate kernels on this GPU and produces a tuning JSON)</label></p>
+    <p><button id="start">Start</button> Status: <strong id="status">waiting for Start</strong> · <span id="elapsed"></span></p>
+    <p class="muted">Close other GPU-heavy tabs and keep this tab in the foreground while it runs.
+      Query parameters: <code>?frames=30&amp;warmup=5&amp;variants=q8,f16,f32&amp;ab=1&amp;abVariant=f16&amp;calibrate=1&amp;autostart=1</code>.</p>
+    <p>Now: <span id="step">–</span></p>
+  </div>
+  <div id="gpuerr" class="banner" hidden></div>
   <div id="summary"></div>
-  <h2 style="font-size:15px">Result JSON <button id="copy">Copy</button></h2>
-  <p class="muted">Please paste this back to us.</p>
+  <h2>Result JSON <button id="copy">Copy</button></h2>
+  <p class="muted">Please paste all of this back to us.</p>
   <textarea id="json" readonly placeholder="(appears when the run finishes)"></textarea>
-  <h2 style="font-size:15px">Log</h2>
+  <div id="tuning-box" hidden>
+    <h2>Tuning JSON <button id="copy-tuning">Copy</button> <button id="save">Save for the demo</button></h2>
+    <p class="muted">"Save for the demo" stores it in this browser (localStorage, this origin). To apply it for every browser,
+      save it as <code>web/models/mrt2_small/tuning.json</code>. It is also part of the result JSON above.
+      <span id="saved" class="good"></span></p>
+    <textarea id="tuning" readonly></textarea>
+  </div>
+  <h2>Log</h2>
   <pre id="out"></pre>
   <script>
-    document.getElementById('copy').onclick = async () => {
-      const t = document.getElementById('json');
+    const copy = async (id) => {
+      const t = document.getElementById(id);
       t.select();
       try { await navigator.clipboard.writeText(t.value); } catch { document.execCommand('copy'); }
     };
+    document.getElementById('copy').onclick = () => copy('json');
+    document.getElementById('copy-tuning').onclick = () => copy('tuning');
   </script>
   <script type="module" src="/dist/bench/model.js"></script>
 </body>

@@ -25,11 +25,19 @@
         <label>Weights
           <select id="variant">
             <option value="f16">f16 (504 MB)</option>
+            <option value="q8">q8 (331 MB, 8-bit Depthformer)</option>
             <option value="f32">f32 (1004 MB)</option>
+          </select>
+        </label>
+        <label>Tuning
+          <select id="tuning-src">
+            <option value="auto">saved (browser, else models/…/tuning.json)</option>
+            <option value="none">defaults</option>
           </select>
         </label>
         <button id="load" class="primary">Load model</button>
       </div>
+      <div id="tuning-status" class="muted small"></div>
       <div class="progress"><div id="bar"></div></div>
       <div id="load-status" class="muted">Weights are cached by the browser after the first load.</div>
     </section>
@@ -106,7 +114,7 @@
   </main>
 
   <footer class="muted small">
-    URL options: <code>?variant=f32</code> <code>&amp;worker=0</code> (run on the main thread) <code>&amp;port=1</code> (no SharedArrayBuffer)
+    URL options: <code>?variant=q8|f16|f32</code> <code>&amp;tuning=auto|stored|file|none</code> <code>&amp;pipeline=fused|reference</code> <code>&amp;worker=0</code> (run on the main thread) <code>&amp;port=1</code> (no SharedArrayBuffer)
     <code>&amp;lead=6</code> <code>&amp;startFrames=3</code> <code>&amp;models=/models/mrt2_small</code>.
     Model benchmark: <a href="/bench/model.html">/bench/model.html</a>.
   </footer>

@@ -15,7 +15,8 @@
 """End-to-end golden vectors: conditioning -> tokens -> audio.
 
 Usage (after depthformer_export.py [--dtype q8] and codec_export.py):
-  python web/tools/e2e_make_testdata.py [--frames_long 48]
+  python web/tools/e2e_make_testdata.py [--frames_long 48] [--variants f32,f16,q8]
+                                        [--kinds short,long]
 
 Composes the two NumPy golden models exactly as the WebGPU engine composes
 its two plans: each frame, `depthformer_golden.step` samples 12 unique token
@@ -205,11 +206,16 @@ def main():
   parser.add_argument('--frames_short', type=int, default=5)
   parser.add_argument('--frames_long', type=int, default=48)
   parser.add_argument('--variants', default='f32,f16,q8')
+  parser.add_argument('--kinds', default='short,long',
+                      help='short (5 frames, for the tests and the model '
+                      'benchmark parity check) and/or long (slow tests)')
   args = parser.parse_args()
   styles = load_styles()
   results = {}
   for variant in args.variants.split(','):
     for kind, n in (('short', args.frames_short), ('long', args.frames_long)):
+      if kind not in args.kinds.split(','):
+        continue
       rows, changes, desc = schedule(n, styles)
       results[(variant, kind)] = write(f'e2e_{kind}_{variant}', variant, rows,
                                        changes, desc)

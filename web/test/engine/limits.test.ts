@@ -87,7 +87,10 @@ test('engine under minimal device limits: f16, f32, q8 (fused) and f16 (referenc
         schedule(e, g);
         const r = await run(e, FRAMES);
         await gpu.queue.onSubmittedWorkDone();
-        t.log(`${c.variant}/${c.pipeline}: loaded in ${loadS.toFixed(1)} s, ${e.info.dispatchesPerFrame} dispatches/frame; ${compare(r, g, FRAMES)[0]}`);
+        t.log(`${c.variant}/${c.pipeline}: loaded in ${loadS.toFixed(1)} s, ${e.info.dispatchesPerFrame} dispatches/frame ` +
+          `(Depthformer ${e.info.depthformerDispatches}, codec ${e.info.codecDispatches}); weights read/frame: Depthformer ` +
+          `${(e.info.depthformerBytesPerFrame / 1e6).toFixed(1)} MB (${(e.info.depthformerBytesPerFrameCondUnchanged / 1e6).toFixed(1)} MB unchanged cond), ` +
+          `codec ${(e.info.codecBytesPerFrame / 1e6).toFixed(1)} MB; ${compare(r, g, FRAMES)[0]}`);
         assert(e.gpuErrors.count === 0, `${c.variant}/${c.pipeline}: GPU errors ${JSON.stringify(e.gpuErrors.first)}`);
 
         if (c.variant === 'f16' && c.pipeline === 'fused') {

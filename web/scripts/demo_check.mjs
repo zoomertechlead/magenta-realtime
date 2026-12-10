@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-// npm run demo:check [-- --frames=4 --port --main-thread --variant=f32
-//                       --screenshot=/path/shot.png --headed]
+// npm run demo:check [-- --frames=4 --port --main-thread --variant=q8|f16|f32
+//                       --tuning=auto|none --screenshot=/path/shot.png --headed]
 // Drives demo/index.html in headless Chromium: loads the model, starts
 // playback, checks that audio reaches the AudioWorklet and is non-silent
 // after frame 0, changes the style and presses a key and checks that the
@@ -31,7 +31,7 @@ const args = process.argv.slice(2);
 const arg = (name, def) => args.find((a) => a.startsWith(`--${name}=`))?.split('=').slice(1).join('=') ?? def;
 const FRAMES = Number(arg('frames', '4'));
 const shot = arg('screenshot', '');
-const q = new URLSearchParams({startFrames: '1', lead: '3', variant: arg('variant', 'f16')});
+const q = new URLSearchParams({startFrames: '1', lead: '3', variant: arg('variant', 'f16'), tuning: arg('tuning', 'auto')});
 if (args.includes('--port')) q.set('port', '1');
 if (args.includes('--main-thread')) q.set('worker', '0');
 
@@ -51,12 +51,16 @@ try {
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(`page error: ${e.message}`));
-  page.on('console', (m) => m.type() === 'error' && errors.push(`console error: ${m.text()}`));
+  // An absent models/.../tuning.json is expected (404); every other HTTP
+  // error is reported with its URL by the response handler, so Chromium's
+  // URL-less "Failed to load resource" console line is not counted twice.
+  const optional404 = (u) => /\/tuning\.json$/.test(new URL(u).pathname);
+  page.on('console', (m) => m.type() === 'error' && !/^Failed to load resource/.test(m.text()) && errors.push(`console error: ${m.text()}`));
   page.on('requestfailed', (r) => errors.push(`request failed: ${r.url()}`));
-  page.on('response', (r) => r.status() >= 400 && errors.push(`HTTP ${r.status()} ${r.url()}`));
+  page.on('response', (r) => r.status() >= 400 && !(r.status() === 404 && optional404(r.url())) && errors.push(`HTTP ${r.status()} ${r.url()}`));
   const demo = () => page.evaluate(() => {
     const d = window.__mrtDemo;
-    return {phase: d.phase, ready: d.ready, status: d.status, player: d.player, peak: d.peakSinceStart, errors: d.errors, transport: d.transport};
+    return {phase: d.phase, ready: d.ready, status: d.status, player: d.player, peak: d.peakSinceStart, errors: d.errors, transport: d.transport, tuning: d.tuning};
   });
   const waitFor = async (pred, what, timeoutS) => {
     const end = Date.now() + timeoutS * 1000;
@@ -76,6 +80,10 @@ try {
   await page.click('#load');
   d = await waitFor((x) => x.phase === 'ready', 'model load', 600);
   log(`loaded: ${await page.locator('#load-status').textContent()}`);
+  log(`${await page.locator('#tuning-status').textContent()}`);
+  check(d.ready.info.variant === q.get('variant'), `variant ${d.ready.info.variant} loaded (Depthformer ${d.ready.info.depthformerWeights}, ${d.ready.info.pipeline})`);
+  check(!!d.tuning, `tuning resolved before load (from ${d.tuning?.from})`);
+  check(d.ready.limits !== undefined, `engine device created with minimal limits (raised: ${JSON.stringify(d.ready.limits)})`);
   check(d.ready.thread === (q.get('worker') === '0' ? 'main' : 'worker'), `engine runs on the ${d.ready.thread} thread`);
 
   await page.click('#start');
