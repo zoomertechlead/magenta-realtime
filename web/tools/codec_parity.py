@@ -14,8 +14,7 @@
 
 """Checks codec_golden.py against the JAX streaming decode path.
 
-Usage (after codec_export.py --dtype float32/float16 and
-codec_make_testdata.py):
+Usage (after codec_export.py and codec_make_testdata.py):
   python web/tools/codec_parity.py
 
 Reference: the SpectroStream module of magenta_rt/jax/spectrostream.py built
@@ -64,7 +63,8 @@ class JaxCodec:
     from safetensors import safe_open  # pylint: disable=g-import-not-at-top
     import sequence_layers.jax as sl  # pylint: disable=g-import-not-at-top
     from magenta_rt import paths  # pylint: disable=g-import-not-at-top
-    from magenta_rt.jax import spectrostream  # pylint: disable=g-import-not-at-top
+    # pylint: disable-next=g-import-not-at-top
+    from magenta_rt.jax import spectrostream
     from magenta_rt.jax import system  # pylint: disable=g-import-not-at-top
 
     self.jax, self.jnp, self.sl, self.system = jax, jnp, sl, system
@@ -123,8 +123,9 @@ class JaxCodec:
     return np.asarray(self._layer(self.params, x).values[0])
 
   def to_int16(self, audio):
-    return np.asarray(self.system._float_samples_to_int16(  # pylint: disable=protected-access
-        self.jnp.asarray(audio)))
+    # pylint: disable-next=protected-access
+    to_int16 = self.system._float_samples_to_int16
+    return np.asarray(to_int16(self.jnp.asarray(audio)))
 
 
 def golden_decode(weights, tokens):

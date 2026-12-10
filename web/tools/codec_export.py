@@ -15,8 +15,11 @@
 """Exports the mrt2_small SpectroStream decode path as a web tensor bundle.
 
 Usage:
-  python web/tools/codec_export.py                    # -> web/models/mrt2_small/codec/
-  python web/tools/codec_export.py --dtype float16    # -> .../codec_f16/
+  python web/tools/codec_export.py                  # both bundles below
+  python web/tools/codec_export.py --dtype float32  # -> .../codec/
+  python web/tools/codec_export.py --dtype float16  # -> .../codec_f16/
+
+(output under web/models/mrt2_small/)
 
 Reads ONLY the tensors the streaming decode path uses from the mrt2_small
 checkpoint (`params/soundstream/decoder/*` and the first 12 of 64 RVQ
@@ -45,6 +48,10 @@ Tensor layouts (all row-major / C-contiguous, channels fastest):
                          sum_k re[k]*basis[k,0,n] + im[k]*basis[k,1,n].
   istft/window           [960]             the synthesis window alone (for
                          reference/debugging only; already in the basis).
+
+With --dtype float16 every checkpoint tensor is stored as float16, but
+istft/* stays float32 (see FLOAT32_PREFIXES); per-tensor dtypes are in the
+manifest. The engine is expected to compute in float32 either way.
 
 Nothing needs folding: SpectroStream's decoder uses no weight norm
 (`global_weight_norm=False`) and no normalization layers, so the checkpoint
@@ -82,6 +89,10 @@ INPUT_CHANNELS = 512  # decoder_base_conv_depth * prod(mults) = 64 * 8.
 # decoder_lookahead (1 token frame) * total time stride (2 * 2 = 4).
 DECODER_LOOKAHEAD_STFT_FRAMES = 4
 INT16_GAIN = 0.5  # system._float_samples_to_int16.
+# Tensors kept in float32 even in a float16 bundle. The iSTFT basis is not a
+# learned weight, and storing it in float16 alone costs ~20 dB of output SNR
+# (measured: 42 dB vs 63 dB for all other tensors in float16), for 3.7 MB.
+FLOAT32_PREFIXES = ('istft/',)
 
 # Upsampling residual blocks, in execution order. `ckpt` is the checkpoint
 # scope (decoder_{i}); stride is (time, freq); `split_before` marks where
@@ -270,6 +281,7 @@ def build_meta(dtype, checkpoint, shapes):
           'tokens -> 1920 stereo samples per step. Spec: '
           'web/tools/codec_golden.py.'),
       'dtype': dtype,
+      'float32_tensors': [p + '*' for p in FLOAT32_PREFIXES],
       'compute_dtype': 'float32',
       'source': {
           'checkpoint': pathlib.Path(checkpoint).name,
@@ -339,7 +351,7 @@ def export(checkpoint, out_dir, dtype):
     def put(name, array):
       nonlocal num_params
       array = np.ascontiguousarray(array)
-      if array.dtype.kind == 'f':
+      if array.dtype.kind == 'f' and not name.startswith(FLOAT32_PREFIXES):
         array = array.astype(np_dtype)
       writer.add(name, array)
       num_params += array.size
@@ -361,8 +373,9 @@ def export(checkpoint, out_dir, dtype):
     for blk in meta['blocks']:
       name, scope = blk['name'], d + blk['checkpoint_scope']
       kt, kf = blk['convt_kernel']
-      put(f'{name}/convT/w', get(f'{scope}/conv2dtranspose_{kt}x{kf}/conv/kernel'))
-      put(f'{name}/convT/b', get(f'{scope}/conv2dtranspose_{kt}x{kf}/conv/bias'))
+      convt = f'{scope}/conv2dtranspose_{kt}x{kf}/conv'
+      put(f'{name}/convT/w', get(f'{convt}/kernel'))
+      put(f'{name}/convT/b', get(f'{convt}/bias'))
       put(f'{name}/conv/w', get(f'{scope}/conv2d_3x3/conv/kernel'))
       put(f'{name}/conv/b', get(f'{scope}/conv2d_3x3/conv/bias'))
       if blk['shortcut_conv']:
@@ -407,16 +420,20 @@ def main():
   parser.add_argument('--checkpoint', default=None,
                       help='mrt2_small.safetensors (default: magenta_rt '
                            'paths.resolve_checkpoint)')
-  parser.add_argument('--dtype', default='float32',
-                      choices=('float32', 'float16'))
+  parser.add_argument('--dtype', default=None,
+                      choices=('float32', 'float16'),
+                      help='Export only this dtype (default: both)')
   parser.add_argument('--out', default=None,
-                      help='Output dir (default: web/models/mrt2_small/'
-                           'codec or codec_f16)')
+                      help='Output dir; requires --dtype (default: '
+                           'web/models/mrt2_small/codec or codec_f16)')
   args = parser.parse_args()
+  if args.out and not args.dtype:
+    parser.error('--out requires --dtype')
   checkpoint = args.checkpoint or default_checkpoint()
-  out = args.out or REPO_ROOT / 'web/models/mrt2_small' / (
-      'codec' if args.dtype == 'float32' else 'codec_f16')
-  export(checkpoint, out, args.dtype)
+  for dtype in [args.dtype] if args.dtype else ['float32', 'float16']:
+    out = args.out or REPO_ROOT / 'web/models/mrt2_small' / (
+        'codec' if dtype == 'float32' else 'codec_f16')
+    export(checkpoint, out, dtype)
 
 
 if __name__ == '__main__':

@@ -21,7 +21,10 @@ round-off, what `MagentaRTSampler` (magenta_rt/jax/system.py) computes with
 `quantizer.codes_to_embeddings_layer`, `embeddings_to_waveform_layer` (=
 SpectroStream decoder + inverse STFT, sequence_layers `step`) and
 `_float_samples_to_int16`. Weights come ONLY from the web bundle written by
-codec_export.py. Pure NumPy, float32 compute, no FFT.
+codec_export.py. Pure NumPy, float32 compute, no FFT. Every step's token
+frame is assumed valid (as in the system, which always feeds a sampled
+frame); sequence_layers' invalid-frame masking is only modelled where it
+matters, in the lookahead (step 11).
 
 Notation
 --------
@@ -100,10 +103,11 @@ conv2d_transpose (Conv2DTranspose, time 'causal', freq 'same'; stride st,sf):
   partial sums. The first st*T rows (+ bias) are this step's output; the last
   kt-st rows (without bias) become the new carry. Here kt-st = 2 for every
   transposed conv (kt=4,st=2 and kt=3,st=1).
-  In a gather formulation the carry is equivalent to keeping the last input
-  frame(s) (history) instead of partial sums: for kt=4,st=2 the outputs of
-  step n depend on inputs n-1 and n; for kt=3, st=1 on the last 3 input
-  frames. Either realisation is fine; only the outputs are specified.
+  In a gather formulation the carry is equivalent to keeping a history of
+  the last ceil((kt-st)/st) INPUT frames (ELU'd) instead of partial sums:
+  1 frame for kt=4,st=2 and 2 frames for kt=3,st=1 (which then is just a
+  causal 3-tap conv in time with the time taps reversed). Either realisation
+  is fine; only the outputs are specified.
 
 conv1x1: y = x @ w + b per (g, t, f) position (stateless).
 

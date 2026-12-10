@@ -72,8 +72,9 @@ def generate_system_tokens(num_frames):
 
   mrt = system.MagentaRTSystem(size='mrt2_small', style_model=object())
   sampler = mrt._sampler  # pylint: disable=protected-access
-  block, constants = mrt._build_conditioning(  # pylint: disable=protected-access
-      {'mulan_tokens_25hz': MUSICCOCA})
+  # pylint: disable=protected-access
+  block, constants = mrt._build_conditioning({'mulan_tokens_25hz': MUSICCOCA})
+  # pylint: enable=protected-access
   rngs = {'params': jax.random.PRNGKey(42), 'random': jax.random.PRNGKey(0)}
 
   def capture(mdl, method_name):
@@ -177,6 +178,15 @@ def main():
   short_meta['token_source'] = dict(
       common['token_source'], frames_real=[0, min(n, args.real_frames)],
       note=f'first {n} frames of codec_long')
+  if n <= args.real_frames:
+    del short_meta['token_source']['frames_random']
+    del short_meta['token_source']['random']
+  short_meta['intermediate_notes'] = {
+      'output': 'decoder output spectra BEFORE the lookahead zeroing '
+                '(in step 0 all 4 frames are then zeroed)',
+      'istft_frames': 'windowed iSTFT frames AFTER the lookahead zeroing',
+      'shapes': '[G, T, F, C] per codec_golden.py; rvq is [256]',
+  }
   short_dir = TESTDATA / 'codec_short'
   with bundle.BundleWriter(short_dir, meta=short_meta) as w:
     w.add('tokens', tokens[:n])
