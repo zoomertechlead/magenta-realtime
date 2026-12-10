@@ -36,7 +36,7 @@
  * browser resamples to the device if needed).
  */
 
-import {H, PLAYER_STATE, RING_HEADER_INTS, type PlayerStats, type PortRingMessage} from './ring.js';
+import {H, PLAYER_STATE, RING_HEADER_INTS, applyFlush, copyFromRing, type PlayerStats, type PortRingMessage} from './ring.js';
 
 declare const sampleRate: number;
 declare class AudioWorkletProcessor {
@@ -67,6 +67,8 @@ class MrtPlayer extends AudioWorkletProcessor {
   private chunkPos = 0;
   private queued = 0;
   private dataPort: MessagePort | null = null;
+  /** Producer's flush epoch (MessagePort mode), echoed in 'consumed' reports. */
+  private epoch = 0;
   private startSamples: number;
   private gain: number;
   private readonly statsInterval: number;
@@ -110,6 +112,8 @@ class MrtPlayer extends AudioWorkletProcessor {
           this.queued += d.data.length >> 1;
           Atomics.store(h, H.WRITE, (Atomics.load(h, H.WRITE) + (d.data.length >> 1)) | 0);
         } else if (d.type === 'flush') {
+          // Messages are ordered: every chunk queued so far predates the flush.
+          this.epoch = d.epoch;
           this.dropAll();
         }
       };
@@ -136,19 +140,7 @@ class MrtPlayer extends AudioWorkletProcessor {
     const g = this.gain;
     let peak = 0;
     if (this.data) {
-      const r = Atomics.load(h, H.READ);
-      const cap = this.capacity;
-      let idx = ((r % cap) + cap) % cap;
-      const d = this.data;
-      for (let i = 0; i < n; i++) {
-        const l = Math.max(-1, Math.min(1, g * d[2 * idx]));
-        const rr = Math.max(-1, Math.min(1, g * d[2 * idx + 1]));
-        L[at + i] = l;
-        R[at + i] = rr;
-        const a = Math.max(Math.abs(l), Math.abs(rr));
-        if (a > peak) peak = a;
-        if (++idx === cap) idx = 0;
-      }
+      peak = copyFromRing(this.data, this.capacity, Atomics.load(h, H.READ), n, g, L, R, at);
     } else {
       let i = 0;
       while (i < n) {
@@ -181,9 +173,9 @@ class MrtPlayer extends AudioWorkletProcessor {
     const R = out[1] ?? out[0];
     const n = L.length;
     const h = this.header;
-    if (Atomics.load(h, H.FLUSH)) {
-      this.dropAll();
-      Atomics.store(h, H.FLUSH, 0);
+    if (this.data && applyFlush(h)) {
+      // Back to buffering (a deliberate discontinuity, not an underrun).
+      if (Atomics.load(h, H.STATE) >= 2) Atomics.store(h, H.STATE, 1);
     }
     let state = Atomics.load(h, H.STATE);
     let wrote = 0;
@@ -232,7 +224,7 @@ class MrtPlayer extends AudioWorkletProcessor {
       peak: Atomics.exchange(h, H.PEAK, 0) / 1e6,
     };
     if (this.dataPort) {
-      this.dataPort.postMessage({type: 'consumed', read: Atomics.load(h, H.READ), stats} satisfies PortRingMessage);
+      this.dataPort.postMessage({type: 'consumed', read: Atomics.load(h, H.READ), epoch: this.epoch, stats} satisfies PortRingMessage);
     }
     this.port.postMessage({type: 'stats', stats, sampleRate});
   }

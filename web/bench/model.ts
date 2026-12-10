@@ -208,8 +208,19 @@ async function runParity(e: MagentaEngine, variant: WeightsVariant): Promise<Par
   if (!P.parity) return null;
   const r = await checkParity(e, `/testdata/e2e_short_${variant}`, P.parityFrames);
   if (!r) log(`  parity: /testdata/e2e_short_${variant}/ not found (run tools/e2e_make_testdata.py), skipped`);
-  else log(`  parity vs NumPy golden (${r.frames} frames): ${r.pass ? 'PASS' : 'FAIL'}; tokens identical for ${r.tokensMatchingFrames} frames, ` +
-    `audio SNR ${f(r.snrDb)} dB (min frame ${f(r.minFrameSnrDb)}), frame 0 silent ${r.frame0Silent}`);
+  else {
+    const fr = r.freeRunning;
+    const tf = r.teacherForced;
+    const L = tf.logits;
+    log(`  parity vs NumPy golden (${r.frames} frames): grade '${r.grade}'${r.pass ? ' (exact: the test-suite criterion)' : ''}`);
+    log(`    free-running: tokens identical for ${fr.tokensMatchingFrames} frames, audio SNR ${f(fr.snrDb)} dB (min frame ${f(fr.minFrameSnrDb)}), frame 0 silent ${fr.frame0Silent}`);
+    log(`    teacher-forced: audio SNR ${f(tf.snrDb)} dB (min frame ${f(tf.minFrameSnrDb)})` + (L
+      ? `, logits max |diff| ${L.maxAbsDiff.toExponential(2)}, mean KL ${L.meanKl.toExponential(2)}, golden in top-k ${L.goldenInTopK}/${L.draws}, ` +
+        `replica draws agree ${L.replicaAgrees}/${L.draws} (max gap ${L.maxDisagreementGap.toExponential(2)})`
+      : ' (golden has no logits: regenerate with tools/e2e_make_testdata.py)'));
+    const fb = (result.adapter as {isFallback?: boolean} | undefined)?.isFallback;
+    if (!r.pass && r.grade !== 'failed' && !fb) log(`    (on a hardware GPU '${r.grade}' means driver arithmetic differs from SwiftShader; the results are not wrong)`);
+  }
   return r;
 }
 
@@ -407,7 +418,7 @@ function estimate(): string {
   const lo = (frames * 0.02 + builds * 5) / 60;
   const hi = (frames * 0.1 + builds * 20) / 60;
   const cal = P.calibrate === '0' ? '' : ` Calibrate adds roughly ${P.calibrate === 'quick' ? '1' : '3-15'} more minutes (it compiles and times hundreds of candidate kernels).`;
-  const mb = {q8: 331, f16: 504, f32: 1004} as Record<string, number>;
+  const mb = {q8: 335, f16: 528, f32: 1052} as Record<string, number>;
   const dl = P.variants.reduce((a, v) => a + (mb[v] ?? 0), 0);
   return `About ${frames} timed frames and ${builds} engine builds: on a desktop GPU we expect roughly ${Math.max(1, Math.round(lo))}-${Math.ceil(hi)} min ` +
     `(an estimate from 20-100 ms per frame and 5-20 s per shader build; nothing has been measured on a real GPU yet), plus the first-time download ` +
@@ -500,7 +511,7 @@ function summarize(vs: VariantResult[], ab: Record<string, unknown> | null): Rec
     realtime: Object.fromEntries(ok.map((v) => [v.variant, v.streaming!.realtimeFactor >= 1])),
     streamingMsPerFrame: Object.fromEntries(ok.map((v) => [v.variant, v.streaming!.msPerFrame])),
     fastestVariant: fastest?.variant ?? null,
-    parityPass: Object.fromEntries(vs.filter((v) => v.parity).map((v) => [v.variant, v.parity!.pass])),
+    parityGrade: Object.fromEntries(vs.filter((v) => v.parity).map((v) => [v.variant, v.parity!.grade])),
     abVsDefault: ab
       ? Object.fromEntries([...(ab.depthformer as AbEntry[]), ...(ab.codec as AbEntry[])].map((x) => [x.name, x.vsDefault ?? x.error ?? null]))
       : null,
@@ -513,7 +524,7 @@ function renderSummary(vs: VariantResult[], ab: Record<string, unknown> | null):
   const rows = vs.map((v) => {
     if (!v.streaming) return `<tr><td>${v.variant}</td><td colspan="8" class="bad">${v.error ?? ''}</td></tr>`;
     const r = v.streaming.realtimeFactor;
-    const par = v.parity ? (v.parity.pass ? '<span class="good">pass</span>' : `<span class="bad">fail (${v.parity.tokensMatchingFrames}/${v.parity.frames} frames, ${f(v.parity.snrDb)} dB)</span>`) : 'n/a';
+    const par = v.parity ? `<span class="${v.parity.grade === 'failed' ? 'bad' : 'good'}">${v.parity.grade}</span>` : 'n/a';
     return `<tr><td>${v.variant}</td><td>${f(v.depthformer?.latency.medianMs)}</td><td>${f(v.codec?.latency.medianMs)}</td><td>${f(v.engine?.latency.medianMs)}</td>` +
       `<td>${f(v.engine?.throughputMs)}</td><td>${f(v.streaming.msPerFrame)}</td><td class="${r >= 1 ? 'good' : 'bad'}">${r.toFixed(r < 0.1 ? 4 : 2)}×</td>` +
       `<td>${v.gpu ? `${f(v.gpu.depthformerMs)} + ${f(v.gpu.codecMs)}` : 'n/a'}</td><td>${par}</td></tr>`;

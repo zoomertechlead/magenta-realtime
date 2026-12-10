@@ -50,6 +50,9 @@ Tensors (frames on axis 0):
   tokens       int32 [F, 12]    unique token ids
   codec_tokens int32 [F, 12]    codec indices
   audio        float32 [F, 1920, 2]
+  logits       float32 [F, 12, 1024] soft-capped logits each draw saw (for
+               the graded parity check, src/engine/parity.ts: on another
+               GPU it teacher-forces these tokens and compares logits)
 meta: seed, variant, bundle paths, change frames, per-segment descriptions.
 """
 
@@ -147,14 +150,14 @@ def run(variant, rows):
   cw = codec_golden.Weights(codec_dir)
   dstate = depthformer_golden.init_state(dw)
   cstate = codec_golden.init_state(cw)
-  out = {k: [] for k in ('cond', 'tokens', 'codec_tokens', 'audio')}
+  out = {k: [] for k in ('cond', 'tokens', 'codec_tokens', 'audio', 'logits')}
   t0 = time.time()
   for r in rows:
     cond = depthformer_golden.build_cond_tokens(
         style=r['style'], notes=r['notes'], drums=r['drums'],
         cfg_musiccoca=r['cfg'][0], cfg_notes=r['cfg'][1],
         cfg_drums=r['cfg'][2])
-    tokens, dstate, _ = depthformer_golden.step(
+    tokens, dstate, inter = depthformer_golden.step(
         dw, dstate, cond, temperature=r['temperature'], top_k=r['top_k'],
         seed=SEED)
     codes = depthformer_golden.to_codec_indices(tokens, dw.meta)
@@ -163,6 +166,7 @@ def run(variant, rows):
     out['tokens'].append(tokens)
     out['codec_tokens'].append(codes)
     out['audio'].append(audio.astype(np.float32))
+    out['logits'].append(inter['logits'].astype(np.float32))
   dt = time.time() - t0
   return {k: np.stack(v) for k, v in out.items()}, dt, df_dir, codec_dir
 
@@ -196,6 +200,7 @@ def write(name, variant, rows, changes, desc):
     wr.add('tokens', res['tokens'].astype(np.int32))
     wr.add('codec_tokens', res['codec_tokens'].astype(np.int32))
     wr.add('audio', res['audio'])
+    wr.add('logits', res['logits'])
   print(f'{name}: {n} frames in {dt:.1f} s, audio rms (frames 1+) {rms:.4f}, '
         f'frame-0 max |audio| {np.abs(res["audio"][0]).max():.1e}')
   return res

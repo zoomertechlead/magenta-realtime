@@ -152,3 +152,35 @@ test('bundle: missing manifest gives a clear error', async () => {
   }
   assert(/manifest\.json HTTP 404/.test(msg), msg);
 });
+
+test('bundle: a failing Cache API (quota, private mode) degrades to uncached loading, never a failed load', async (t) => {
+  const cacheName = `mrt-test-fail-${Date.now()}`;
+  t.defer(() => void caches.delete(cacheName));
+  const proto = Cache.prototype as unknown as {put: Cache['put']};
+  const put = proto.put;
+  const warn = console.warn;
+  const warnings: string[] = [];
+  proto.put = () => Promise.reject(new DOMException('quota exceeded (test)', 'QuotaExceededError'));
+  console.warn = (...a: unknown[]) => void warnings.push(a.map(String).join(' '));
+  try {
+    const ref = await (await openBundle('/dist/fixtures/js_small', {cache: false})).readTensors();
+    const b = await openBundle('/dist/fixtures/js_small', {cache: true, cacheName});
+    const got = await b.readTensors();
+    for (const [k, v] of ref) expectEqual(got.get(k)!, v, k);
+    assert(warnings.some((w) => /quota exceeded \(test\)/.test(w)), `expected a cache warning, got ${JSON.stringify(warnings)}`);
+  } finally {
+    proto.put = put;
+    console.warn = warn;
+  }
+  // and a cache that cannot even be opened
+  const open = caches.open;
+  (caches as {open: CacheStorage['open']}).open = () => Promise.reject(new DOMException('storage disabled (test)', 'SecurityError'));
+  console.warn = () => {};
+  try {
+    const b = await openBundle('/dist/fixtures/js_small', {cache: true, cacheName});
+    assert((await b.readTensors()).size > 0, 'loaded without a cache');
+  } finally {
+    (caches as {open: CacheStorage['open']}).open = open;
+    console.warn = warn;
+  }
+});

@@ -255,31 +255,53 @@ export class Bundle {
     let fromCache = false;
     let cache: Cache | null = null;
     const key = `${url}?v=${this.version}`;
+    // The Cache API is an optimization: any failure there (quota exceeded,
+    // private browsing, storage disabled) degrades to "not cached" with a
+    // warning and never fails the load.
+    const warn = (what: string, e: unknown) => console.warn(`Bundle ${this.url}: ${what} failed, continuing without the cache: ${e instanceof Error ? e.message : e}`);
     if (this.opts.cache && typeof caches !== 'undefined') {
-      cache = await caches.open(this.opts.cacheName ?? 'mrt-web-bundles');
-      res = (await cache.match(key)) ?? undefined;
-      fromCache = !!res;
-      if (!res) {
-        // Drop other versions of this shard.
-        const prefix = new URL(url, location.href).href + '?v=';
-        for (const req of await cache.keys()) {
-          if (req.url.startsWith(prefix)) await cache.delete(req);
+      try {
+        cache = await caches.open(this.opts.cacheName ?? 'mrt-web-bundles');
+        res = (await cache.match(key)) ?? undefined;
+        fromCache = !!res;
+        if (!res) {
+          // Drop other versions of this shard.
+          const prefix = new URL(url, location.href).href + '?v=';
+          for (const req of await cache.keys()) {
+            if (req.url.startsWith(prefix)) await cache.delete(req);
+          }
         }
+      } catch (e) {
+        warn('cache lookup', e);
+        cache = null;
+        res = undefined;
+        fromCache = false;
       }
     }
-    if (!res) {
-      res = await fetch(url, this.opts.fetchInit);
-      if (!res.ok) throw new Error(`Bundle ${this.url}: ${shard.file} HTTP ${res.status}`);
-      if (cache && res.body) {
-        const [a, b] = res.body.tee();
-        const headers = new Headers({'Content-Type': 'application/octet-stream'});
-        const put = cache.put(key, new Response(b, {headers}));
-        await readInto(new Response(a), out, url, (n) => onChunk?.(n, false));
-        await put;
+    if (fromCache && res) {
+      try {
+        await readInto(res, out, url, (n) => onChunk?.(n, true));
         return;
+      } catch (e) {
+        // A truncated / corrupt cache entry: drop it and fetch.
+        warn(`reading the cached ${shard.file}`, e);
+        void cache?.delete(key).catch(() => {});
       }
     }
-    await readInto(res, out, url, (n) => onChunk?.(n, fromCache));
+    res = await fetch(url, this.opts.fetchInit);
+    if (!res.ok) throw new Error(`Bundle ${this.url}: ${shard.file} HTTP ${res.status}`);
+    await readInto(res, out, url, (n) => onChunk?.(n, false));
+    if (cache) {
+      // Stored after the shard was read (no tee: a slow put cannot make the
+      // stream buffer a whole shard behind it); new Response(bytes) copies
+      // `out` (one transient copy of one shard). Failures only warn.
+      const headers = new Headers({'Content-Type': 'application/octet-stream'});
+      try {
+        await cache.put(key, new Response(out as Uint8Array<ArrayBuffer>, {headers}));
+      } catch (e) {
+        warn(`caching ${shard.file}`, e);
+      }
+    }
   }
 
   /**

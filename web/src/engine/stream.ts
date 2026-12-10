@@ -63,12 +63,19 @@ export class EngineStream {
     this.loop = this.run();
   }
 
-  /** Stops generating (frames already in flight are dropped on restart). */
+  /**
+   * Stops generating. Frames already submitted stay queued in the engine and
+   * are the first ones written on the next start(): every frame the model
+   * generated is delivered in order, so the generated stream has no gap
+   * (dropping them, as an earlier version did, skipped frames whose state
+   * the model had already advanced past). What the player had buffered is
+   * dropped by its own stop(), so playback resumes about one lead later in
+   * the piece; call reset() for a fresh start from frame 0.
+   */
   async stop(): Promise<void> {
     this.running = false;
     await this.loop;
     this.loop = null;
-    this.engine.discardPending();
   }
 
   private async run(): Promise<void> {

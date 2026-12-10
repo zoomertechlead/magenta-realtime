@@ -59,9 +59,9 @@ import {resolveEngineTuning, type EngineTuning} from './tuning.js';
 
 /**
  * Weight bundles:
- *  - 'f16': depthformer_f16/ + codec_f16/ (default; 426 + 78 MB);
- *  - 'f32': depthformer/ + codec/ (852 + 152 MB);
- *  - 'q8':  depthformer_q8/ (8-bit matrices, f16 group scales; 253 MB) +
+ *  - 'f16': depthformer_f16/ + codec_f16/ (default; 446 + 81 MB);
+ *  - 'f32': depthformer/ + codec/ (893 + 159 MB);
+ *  - 'q8':  depthformer_q8/ (int8 matrices with f32 scales per group of 64, other tensors f16; 253 MB) +
  *           codec_f16/. The codec has no 8-bit export, and q8 exists to
  *           minimize weight traffic, so it pairs with the f16 codec (73 MB
  *           of codec weights read per frame instead of 146 MB for f32).
@@ -95,7 +95,7 @@ export interface SamplingOptions {
 }
 
 export interface EngineOptions extends SamplingOptions {
-  /** Weight bundles: 'f16' (default, 504 MB), 'f32' (1004 MB) or 'q8' (331 MB); see WeightsVariant. */
+  /** Weight bundles: 'f16' (default, 528 MB), 'f32' (1052 MB) or 'q8' (335 MB); see WeightsVariant. */
   variant?: WeightsVariant;
   /** Directory holding depthformer{,_f16,_q8}/ and codec{,_f16}/ (default '/models/mrt2_small'). */
   modelBaseUrl?: string;
@@ -450,7 +450,12 @@ export class MagentaEngine {
     this.codec.reset();
   }
 
-  /** Drops frames already submitted (their conditioning is stale), keeping the stream state. */
+  /**
+   * Drops frames already submitted (their conditioning is stale). Note that
+   * the model state has already advanced past them: the next frame returned
+   * continues after the dropped ones, so the audio has a gap of
+   * `pendingFrames` frames. EngineStream no longer uses this on stop.
+   */
   discardPending(): void {
     this.epoch++;
   }

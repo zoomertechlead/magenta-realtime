@@ -28,7 +28,7 @@
  * transferred to the worklet over a MessagePort. `transport` tells which.
  */
 
-import {SharedAudioRing, type PlayerStats} from './ring.js';
+import {SharedAudioRing, ringCapacity, type PlayerStats} from './ring.js';
 import {SAMPLE_RATE, SAMPLES_PER_FRAME} from './engine.js';
 
 export interface PlayerOptions {
@@ -79,7 +79,7 @@ export class AudioPlayer {
     await ctx.audioWorklet.addModule(opts.workletUrl ?? '/dist/engine/player-worklet.js');
     const capacityFrames = opts.capacityFrames ?? 150;
     const startFrames = opts.startFrames ?? 3;
-    const ring = !opts.forcePort && SharedAudioRing.available ? SharedAudioRing.create(capacityFrames * SAMPLES_PER_FRAME) : null;
+    const ring = !opts.forcePort && SharedAudioRing.available ? SharedAudioRing.create(ringCapacity(capacityFrames * SAMPLES_PER_FRAME)) : null;
     const node = new AudioWorkletNode(ctx, 'mrt-player', {
       numberOfInputs: 0,
       numberOfOutputs: 1,
